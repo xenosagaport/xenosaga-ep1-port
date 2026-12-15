@@ -60,6 +60,7 @@ static SDL_GameController *pad;
 extern int pc_widescreen;               /* pc_gs.c */
 int gsgl_wanted(void);                  /* pc_gs_gl.inc: XENO_PC_RENDERER=gl */
 int gsgl_context(void);
+void gsgl_window_format(void);
 void gsgl_release(void);
 void gsgl_set_windowed(int on);
 int gsgl_present_init(SDL_Window *win, int snapshots);
@@ -151,6 +152,8 @@ void pc_video_init(void)
         }
         if (scale < 1)
             scale = 1;
+        if (glctx)
+            gsgl_window_format();
         win = SDL_CreateWindow("Xenosaga Episode I", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                OUT_W * scale, OUT_H * scale, SDL_WINDOW_RESIZABLE | (glctx ? SDL_WINDOW_OPENGL : 0));
         if (win && glctx && !getenv("XENO_PC_GL_READBACK") &&

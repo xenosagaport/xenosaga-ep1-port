@@ -43,12 +43,11 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <signal.h>
 #include <strings.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "pc_platform.h"
+#include "pc_proc.h"
 #include "pc_mods.h"
 
 #define RATE 48000
@@ -253,23 +252,14 @@ static void free_track(Track *t)
 static void *decoder(void *arg)
 {
     Track *t = arg;
-    int p[2], status, frames = 0, gone;
+    int p[2], frames = 0, gone;
     size_t bytes = 0;
     pid_t pid;
     char *argv[] = { "ffmpeg", "-nostdin", "-v", "error", "-i", t->path, "-f", "s16le", "-ac", "2",
                      "-ar", "48000", "-", NULL };
 
-    if (pipe(p) == 0 && (pid = fork()) >= 0) {
-        if (pid == 0) {
-            int nul = open("/dev/null", O_RDWR);
-
-            dup2(nul, 0);
-            dup2(p[1], 1);
-            close(p[0]);
-            close(p[1]);
-            execvp(argv[0], argv);
-            _exit(127);
-        }
+    if (pc_proc_pipe(p) == 0) {
+        pid = pc_proc_start(argv, (int[]){ -1, p[1] }, 2);
         close(p[1]);
         for (;;) {
             /* chunks are whole frames, so a partial frame read stays in its chunk until completed */
@@ -288,8 +278,8 @@ static void *decoder(void *arg)
             __atomic_store_n(&t->frames, frames, __ATOMIC_RELEASE);
         }
         close(p[0]);
-        kill(pid, SIGTERM);
-        waitpid(pid, &status, 0);
+        pc_proc_kill(pid);
+        pc_proc_wait(pid);
     }
     pthread_mutex_lock(&own_lock);
     gone = t->cancel;

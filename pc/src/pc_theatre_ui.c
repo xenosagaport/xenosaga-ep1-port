@@ -327,13 +327,22 @@ static void pak_load(void)
 {
     char exe[1024], path[1200];
     const char *cands[4];
+#ifdef _WIN32
+    char *self;
+#endif
     ssize_t n;
     int k = 0;
 
     pak_tried = 1;
     if (getenv("XENO_PC_THEATRE_PAK"))
         cands[k++] = getenv("XENO_PC_THEATRE_PAK");
+#ifdef _WIN32
+    n = _get_pgmptr(&self) == 0 && strlen(self) < sizeof(exe) ? (ssize_t)strlen(self) : 0;
+    for (ssize_t i = 0; i < n; i++)
+        exe[i] = self[i] == '\\' ? '/' : self[i];
+#else
     n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+#endif
     if (n > 0) {
         exe[n] = 0;
         *strrchr(exe, '/') = 0;

@@ -34,8 +34,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <sys/syscall.h>
 #include <ucontext.h>
+#endif
 #include <unistd.h>
 
 #include "pc_platform.h"
@@ -75,9 +80,17 @@ _Static_assert(offsetof(struct pc_fx32, xmm) == 272, "fpstate layout");
 extern char __executable_start[], etext[];
 
 static int fpu_on, fpu_log;
+#ifdef _WIN32
+/* the saved registers, in the order the Linux signal frame names them */
+typedef int32_t greg_t;
+enum { REG_EAX, REG_ECX, REG_EDX, REG_EBX, REG_ESP, REG_EBP, REG_ESI, REG_EDI, REG_EIP, REG_EFL, REG_N };
+static DWORD game_tid;
+static DWORD step_pending;              /* the game thread only */
+#else
 static pid_t game_tid;
 static struct sigaction old_fpe, old_trap;
 static __thread int step_pending;
+#endif
 static volatile unsigned long fpu_traps, fpu_steps;
 
 static inline uint32_t mx_get(void) { return __builtin_ia32_stmxcsr(); }
@@ -251,9 +264,8 @@ static void src_of(const Insn *d, const struct pc_fx32 *fx, uint32_t out[4], int
 
 /* Computes the instruction's result with PS2 (single) / IEEE (double)
  * rules. Returns 0 when it is not one handled here. */
-static int emulate(ucontext_t *uc, struct pc_fx32 *fx, const Insn *d)
+static int emulate(greg_t *g, struct pc_fx32 *fx, const Insn *d)
 {
-    greg_t *g = uc->uc_mcontext.gregs;
     uint32_t s[4], *x = fx->xmm[d->reg];
     int i, op = d->op;
 
@@ -384,6 +396,35 @@ static void log_site(uint32_t eip, const char *what)
     fprintf(stderr, "[pc] fpu: %s at %#x (trap %lu)\n", what, eip, fpu_traps);
 }
 
+static volatile unsigned long fpu_unaligned;
+
+/* see "misaligned 16-byte moves" below; returns 1 when the move was done */
+static int unaligned_move(greg_t *g, struct pc_fx32 *fx)
+{
+    uint32_t eip = (uint32_t)g[REG_EIP];
+    int load = -1;
+    Insn d;
+
+    if (eip < (uint32_t)(uintptr_t)__executable_start || eip >= (uint32_t)(uintptr_t)etext ||
+        !decode((const uint8_t *)(uintptr_t)eip, g, &d) || !d.mem || !(d.addr & 15) || d.addr < 0x1000)
+        return 0;
+    if ((d.pfx == 0 || d.pfx == 0x66) && (d.op == 0x28 || d.op == 0x29))
+        load = d.op == 0x28;                        /* movaps / movapd */
+    else if (d.pfx == 0x66 && (d.op == 0x6f || d.op == 0x7f))
+        load = d.op == 0x6f;                        /* movdqa */
+    if (load < 0)
+        return 0;
+    if (load)
+        memcpy(fx->xmm[d.reg], (const void *)(uintptr_t)d.addr, 16);
+    else
+        memcpy((void *)(uintptr_t)d.addr, fx->xmm[d.reg], 16);
+    g[REG_EIP] = (greg_t)(eip + d.len);
+    fpu_unaligned++;
+    log_site(eip, "unaligned 16-byte move");
+    return 1;
+}
+
+#ifndef _WIN32
 static void chain(struct sigaction *old, int sig, siginfo_t *si, void *ucv)
 {
     if (old->sa_flags & SA_SIGINFO) {
@@ -418,7 +459,7 @@ static void fpe_handler(int sig, siginfo_t *si, void *ucv)
         return;
     }
     if (eip >= (uint32_t)(uintptr_t)__executable_start && eip < (uint32_t)(uintptr_t)etext &&
-        decode((const uint8_t *)(uintptr_t)eip, g, &d) && emulate(uc, fx, &d)) {
+        decode((const uint8_t *)(uintptr_t)eip, g, &d) && emulate(g, fx, &d)) {
         fx->mxcsr &= ~MX_FLAGS;
         g[REG_EIP] = (greg_t)(eip + d.len);
         log_site(eip, "PS2 result");
@@ -455,39 +496,183 @@ static void trap_handler(int sig, siginfo_t *si, void *ucv)
  * can be off (a crash on the battle results screen). The fault (#GP, no
  * address) is decoded here and the move done unaligned. */
 static struct sigaction old_segv;
-static volatile unsigned long fpu_unaligned;
 
 static void segv_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ucv;
     struct pc_fx32 *fx = (struct pc_fx32 *)uc->uc_mcontext.fpregs;
     greg_t *g = uc->uc_mcontext.gregs;
-    uint32_t eip = (uint32_t)g[REG_EIP];
-    Insn d;
 
-    if (si->si_code == SI_KERNEL && fx && fx->magic == 0 &&
-        eip >= (uint32_t)(uintptr_t)__executable_start && eip < (uint32_t)(uintptr_t)etext &&
-        decode((const uint8_t *)(uintptr_t)eip, g, &d) && d.mem && (d.addr & 15) && d.addr >= 0x1000) {
-        int load = -1;
-
-        if ((d.pfx == 0 || d.pfx == 0x66) && (d.op == 0x28 || d.op == 0x29))
-            load = d.op == 0x28;                    /* movaps / movapd */
-        else if (d.pfx == 0x66 && (d.op == 0x6f || d.op == 0x7f))
-            load = d.op == 0x6f;                    /* movdqa */
-        if (load >= 0) {
-            if (load)
-                memcpy(fx->xmm[d.reg], (const void *)(uintptr_t)d.addr, 16);
-            else
-                memcpy((void *)(uintptr_t)d.addr, fx->xmm[d.reg], 16);
-            g[REG_EIP] = (greg_t)(eip + d.len);
-            fpu_unaligned++;
-            log_site(eip, "unaligned 16-byte move");
-            return;
-        }
-    }
+    if (si->si_code == SI_KERNEL && fx && fx->magic == 0 && unaligned_move(g, fx))
+        return;
     chain(&old_segv, sig, si, ucv);
 }
+#endif /* !_WIN32 */
 
+#ifdef _WIN32
+/* ---- the same on Windows ----
+ * One vectored handler sees every exception first. Windows gives a thread it
+ * starts IEEE floats, whatever the creating thread has, and the library
+ * threads' exceptions are theirs: only the game thread is served here, except
+ * for the misaligned moves. */
+static void ctx_get(const CONTEXT *c, greg_t *g, struct pc_fx32 *fx)
+{
+    g[REG_EAX] = c->Eax; g[REG_ECX] = c->Ecx; g[REG_EDX] = c->Edx; g[REG_EBX] = c->Ebx;
+    g[REG_ESP] = c->Esp; g[REG_EBP] = c->Ebp; g[REG_ESI] = c->Esi; g[REG_EDI] = c->Edi;
+    g[REG_EIP] = c->Eip; g[REG_EFL] = c->EFlags;
+    /* ExtendedRegisters is the FXSAVE image: MXCSR at 24, the XMM registers at 160 */
+    memcpy(&fx->mxcsr, c->ExtendedRegisters + 24, 4);
+    memcpy(fx->xmm, c->ExtendedRegisters + 160, sizeof(fx->xmm));
+}
+
+static LONG ctx_resume(CONTEXT *c, const greg_t *g, const struct pc_fx32 *fx)
+{
+    c->Eax = g[REG_EAX]; c->Ecx = g[REG_ECX]; c->Edx = g[REG_EDX]; c->Ebx = g[REG_EBX];
+    c->Esp = g[REG_ESP]; c->Ebp = g[REG_EBP]; c->Esi = g[REG_ESI]; c->Edi = g[REG_EDI];
+    c->Eip = g[REG_EIP]; c->EFlags = g[REG_EFL];
+    memcpy(c->ExtendedRegisters + 24, &fx->mxcsr, 4);
+    memcpy(c->ExtendedRegisters + 160, fx->xmm, sizeof(fx->xmm));
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+PC_HOST_CALLED static LONG CALLBACK exception_handler(EXCEPTION_POINTERS *ep)
+{
+    const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    CONTEXT *c = ep->ContextRecord;
+    greg_t g[REG_N];
+    struct pc_fx32 fx;
+    uint32_t eip;
+    Insn d;
+
+    switch (er->ExceptionCode) {
+    case EXCEPTION_ACCESS_VIOLATION:    /* #GP: "read of address 0xffffffff" */
+        if (er->NumberParameters < 2 || er->ExceptionInformation[1] != 0xffffffffu)
+            return EXCEPTION_CONTINUE_SEARCH;
+        mx_set(MX_DEFAULT);
+        ctx_get(c, g, &fx);
+        return unaligned_move(g, &fx) ? ctx_resume(c, g, &fx) : EXCEPTION_CONTINUE_SEARCH;
+    case EXCEPTION_SINGLE_STEP:
+        if (!step_pending || GetCurrentThreadId() != game_tid)
+            return EXCEPTION_CONTINUE_SEARCH;
+        step_pending = 0;
+        ctx_get(c, g, &fx);
+        g[REG_EFL] &= ~EFL_TF;
+        fx.mxcsr &= ~MX_TRAPS & ~MX_FLAGS;
+        return ctx_resume(c, g, &fx);
+    case EXCEPTION_FLT_DIVIDE_BY_ZERO: case EXCEPTION_FLT_INVALID_OPERATION: case EXCEPTION_FLT_OVERFLOW:
+    case EXCEPTION_FLT_STACK_CHECK: case EXCEPTION_FLT_UNDERFLOW: case EXCEPTION_FLT_INEXACT_RESULT:
+    case EXCEPTION_FLT_DENORMAL_OPERAND:
+    case 0xC00002B4: case 0xC00002B5:   /* STATUS_FLOAT_MULTIPLE_FAULTS, _TRAPS: what SSE raises */
+        break;
+    default:
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    ctx_get(c, g, &fx);
+    if (!fpu_on || GetCurrentThreadId() != game_tid || (fx.mxcsr & MX_TRAPS) == MX_TRAPS)
+        return EXCEPTION_CONTINUE_SEARCH;
+    mx_set(MX_DEFAULT);                 /* IEEE in here; the resumed code gets fx.mxcsr */
+    eip = (uint32_t)g[REG_EIP];
+    fpu_traps++;
+    if (eip >= (uint32_t)(uintptr_t)__executable_start && eip < (uint32_t)(uintptr_t)etext &&
+        decode((const uint8_t *)(uintptr_t)eip, g, &d) && emulate(g, &fx, &d)) {
+        fx.mxcsr &= ~MX_FLAGS;
+        g[REG_EIP] = (greg_t)(eip + d.len);
+        log_site(eip, "PS2 result");
+        return ctx_resume(c, g, &fx);
+    }
+    fpu_steps++;
+    fx.mxcsr = (fx.mxcsr | MX_TRAPS) & ~MX_FLAGS;
+    g[REG_EFL] |= EFL_TF;
+    step_pending = 1;
+    log_site(eip, "IEEE single step");
+    return ctx_resume(c, g, &fx);
+}
+
+/* Crash report, like pc_core.c's: the fault, the code addresses on the stack
+ * (look them up in the .debug file), every game thread's state. */
+void pc_kernel_dump(void);
+
+PC_HOST_CALLED static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
+{
+    static LONG once;
+    const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    const uint32_t *sp = (const uint32_t *)(uintptr_t)(ep->ContextRecord->Esp & ~3u);
+    MEMORY_BASIC_INFORMATION mi;
+    char mod[MAX_PATH] = "?";
+    HMODULE m = NULL;
+    int found = 0;
+
+    if (InterlockedExchange(&once, 1))
+        Sleep(INFINITE);
+    mx_set(MX_DEFAULT);
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           er->ExceptionAddress, &m))
+        GetModuleFileNameA(m, mod, sizeof(mod));
+    fprintf(stderr, "\n[pc] *** crash: exception %#lx at instruction %p in %s (base %p), address %#lx, "
+            "host thread %lu%s ***\n", (unsigned long)er->ExceptionCode, er->ExceptionAddress, mod, (void *)m,
+            er->NumberParameters > 1 ? (unsigned long)er->ExceptionInformation[1] : 0, GetCurrentThreadId(),
+            GetCurrentThreadId() == game_tid ? " (the game)" : "");
+    fputs("[pc] stack:", stderr);
+    if (VirtualQuery(sp, &mi, sizeof(mi))) {
+        const uint32_t *end = (const uint32_t *)((char *)mi.BaseAddress + mi.RegionSize);
+
+        for (; sp < end && found < 48; sp++)
+            if (*sp >= (uint32_t)(uintptr_t)__executable_start && *sp < (uint32_t)(uintptr_t)etext) {
+                fprintf(stderr, " %#x", *sp);
+                found++;
+            }
+    }
+    fputc('\n', stderr);
+    pc_kernel_dump();
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 0xC0DE);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+/* Called on the game's host thread before main(). */
+__attribute__((constructor)) static void pc_fpu_init_win32(void)
+{
+    const char *e = getenv("XENO_PC_IEEE");
+    int ieee = e && *e && *e != '0';
+
+    e = getenv("XENO_PC_FPE_LOG");
+    fpu_log = e && *e && *e != '0';
+    game_tid = GetCurrentThreadId();
+    AddVectoredExceptionHandler(1, exception_handler);
+    SetUnhandledExceptionFilter(crash_filter);
+    if (ieee)
+        return;
+    fpu_on = 1;
+    mx_set(MX_GAME);
+}
+
+typedef struct { void *(*fn)(void *); void *arg; } ThreadStart;
+
+PC_HOST_CALLED static void *thread_start(void *p)
+{
+    ThreadStart s = *(ThreadStart *)p;
+
+    free(p);
+    return s.fn(s.arg);
+}
+
+int pc_pthread_create(pthread_t *restrict t, const pthread_attr_t *restrict attr,
+                      void *(*fn)(void *), void *restrict arg)
+{
+    ThreadStart *s = malloc(sizeof(*s));
+    int r;
+
+    if (!s)
+        return 12;                      /* ENOMEM */
+    s->fn = fn;
+    s->arg = arg;
+    r = pthread_create(t, attr, thread_start, s);
+    if (r)
+        free(s);
+    return r;
+}
+
+#else
 /* Threads the port creates (GS workers, device, IOP, movie readers) start
  * with IEEE floats: they are created with the exceptions masked. */
 int pc_pthread_create(pthread_t *restrict t, const pthread_attr_t *restrict attr,
@@ -526,5 +711,7 @@ void pc_fpu_init(void)
     mx_set(MX_GAME);
     fpu_on = 1;
 }
+
+#endif /* _WIN32 */
 
 unsigned long pc_fpu_trap_count(void) { return fpu_traps; }

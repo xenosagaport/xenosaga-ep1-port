@@ -25,14 +25,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <signal.h>
 #include <strings.h>
-#include <sys/mman.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "pc_platform.h"
+#include "pc_proc.h"
 #include "pc_movie.h"
 #include "pc_movie_subs.h"
 #include "pc_mods.h"
@@ -96,28 +94,13 @@ static int alive(void)
 /* Runs argv with stdout captured into out (NUL-terminated). Returns the exit status or -1. */
 static int run_capture(char *const argv[], char *out, size_t size)
 {
-    int p[2], status;
+    int p[2];
     size_t n = 0;
     pid_t pid;
 
-    if (pipe(p) < 0)
+    if (pc_proc_pipe(p) < 0)
         return -1;
-    pid = fork();
-    if (pid < 0) {
-        close(p[0]);
-        close(p[1]);
-        return -1;
-    }
-    if (pid == 0) {
-        int nul = open("/dev/null", O_RDWR);
-
-        dup2(nul, 0);
-        dup2(p[1], 1);
-        close(p[0]);
-        close(p[1]);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
+    pid = pc_proc_start(argv, (int[]){ -1, p[1] }, 2);
     close(p[1]);
     for (;;) {
         ssize_t r = read(p[0], out + n, size - 1 - n);
@@ -130,8 +113,7 @@ static int run_capture(char *const argv[], char *out, size_t size)
     }
     out[n] = 0;
     close(p[0]);
-    waitpid(pid, &status, 0);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return pc_proc_wait(pid);
 }
 
 static double parse_ratio(const char *s)
@@ -518,8 +500,7 @@ void pc_movie_close(void)
     mv.active = 0;
     pthread_cond_broadcast(&mv.cond);
     pthread_mutex_unlock(&mv.lock);
-    if (mv.pid > 0)
-        kill(mv.pid, SIGKILL);
+    pc_proc_kill(mv.pid);
     pthread_join(mv.vthread, NULL);
     if (mv.has_audio)
         pthread_join(mv.athread, NULL);
@@ -528,8 +509,7 @@ void pc_movie_close(void)
     if (mv.vfd >= 0) close(mv.vfd);
     if (mv.afd >= 0) close(mv.afd);
     mv.vfd = mv.afd = -1;
-    if (mv.pid > 0)
-        waitpid(mv.pid, NULL, 0);
+    pc_proc_wait(mv.pid);
     mv.pid = 0;
     pthread_mutex_lock(&mv.lock);
     for (i = 0; i < MOVIE_SLOTS; i++) {
@@ -593,30 +573,20 @@ int pc_movie_open(const char *name, unsigned int lbn, int size)
         /* PS2 sound demuxed by hand only for MPEG program streams (PSS),
          * not for the silent IPU logo streams */
         if (!strcasestr(name, ".ipu"))
-            pss.fd = open(iso, O_RDONLY);
+            pss.fd = open(iso, O_RDONLY | O_CLOEXEC);
     }
     if (probe(input) != 0) {
         pc_log("movie: %s: ffprobe cannot read %s (is ffmpeg installed?); skipped", name, input);
         return -1;
     }
-    if (pipe(vp) < 0 || (mv.has_audio && pipe(ap) < 0))
+    if (pc_proc_pipe(vp) < 0 || (mv.has_audio && pc_proc_pipe(ap) < 0))
         return -1;
     mv.pss_audio = !mv.has_audio && pss.fd >= 0;   /* PS2 sound ffmpeg cannot see */
     snprintf(vrate, sizeof(vrate), "%d", 48000);
-    pid = fork();
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
+    {
         char *argv[40];
-        int n = 0, nul = open("/dev/null", O_RDWR);
+        int n = 0;
 
-        dup2(nul, 0);
-        dup2(vp[1], 1);
-        if (mv.has_audio)
-            dup2(ap[1], 3);
-        for (i = 4; i < 256; i++)
-            close(i);
-        close(vp[0]);
         argv[n++] = "ffmpeg";
         argv[n++] = "-nostdin";
         argv[n++] = "-v"; argv[n++] = "error";
@@ -637,12 +607,17 @@ int pc_movie_open(const char *name, unsigned int lbn, int size)
             argv[n++] = "pipe:3";
         }
         argv[n] = NULL;
-        execvp("ffmpeg", argv);
-        _exit(127);
+        pid = pc_proc_start(argv, (int[]){ -1, vp[1], -1, ap[1] }, mv.has_audio ? 4 : 2);
     }
     close(vp[1]);
     if (mv.has_audio)
         close(ap[1]);
+    if (pid < 0) {
+        close(vp[0]);
+        if (mv.has_audio)
+            close(ap[0]);
+        return -1;
+    }
     mv.pid = pid;
     mv.vfd = vp[0];
     mv.afd = ap[0];
@@ -994,6 +969,7 @@ typedef struct {
     uint8_t *buf;           /* keep_all: every frame; otherwise the latest */
     pid_t pid;
     int fd;
+    char temp[300];         /* the movie's bytes as a file for ffmpeg */
     unsigned int used;
 } IpumSlot;
 
@@ -1014,10 +990,10 @@ static void ipum_stop(IpumSlot *s)
 {
     if (s->fd >= 0)
         close(s->fd);
-    if (s->pid > 0) {
-        kill(s->pid, SIGKILL);
-        waitpid(s->pid, NULL, 0);
-    }
+    pc_proc_kill(s->pid);
+    pc_proc_wait(s->pid);
+    pc_proc_temp_end(s->temp);
+    s->temp[0] = 0;
     s->fd = -1;
     s->pid = 0;
 }
@@ -1030,53 +1006,35 @@ static void ipum_free(IpumSlot *s)
     s->fd = -1;
 }
 
-/* Starts ffmpeg on the movie bytes (a memfd, so the demuxer can seek): raw RGBA frames on a pipe. */
+/* Starts ffmpeg on the movie bytes (as a file, so the demuxer can seek): raw RGBA frames on a pipe. */
 static int ipum_start(IpumSlot *s)
 {
     int p[2], mfd;
-    pid_t pid;
-    const uint8_t *src = s->src;
-    size_t off = 0;
 
-    mfd = memfd_create("ipum", MFD_CLOEXEC);
-    if (mfd < 0)
+    if (pc_proc_temp(s->src, (size_t)s->size, &mfd, s->temp, sizeof(s->temp)) < 0)
         return -1;
-    while (off < (size_t)s->size) {
-        ssize_t r = write(mfd, src + off, (size_t)s->size - off);
-
-        if (r <= 0) {
+    if (pc_proc_pipe(p) < 0) {
+        if (mfd >= 0)
             close(mfd);
-            return -1;
-        }
-        off += (size_t)r;
-    }
-    if (pipe(p) < 0) {
-        close(mfd);
         return -1;
     }
+#ifdef F_SETPIPE_SZ
     fcntl(p[0], F_SETPIPE_SZ, 1 << 20);    /* lets ffmpeg decode ahead */
-    pid = fork();
-    if (pid < 0) {
+#endif
+    {
+        char *argv[] = { "ffmpeg", "-nostdin", "-v", "error", "-f", "ipu", "-i", s->temp,
+                         "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1", NULL };
+
+        s->pid = pc_proc_start(argv, (int[]){ -1, p[1], -1, mfd }, mfd >= 0 ? 4 : 2);
+    }
+    if (mfd >= 0)
         close(mfd);
+    close(p[1]);
+    if (s->pid < 0) {
         close(p[0]);
-        close(p[1]);
+        s->pid = 0;
         return -1;
     }
-    if (pid == 0) {
-        int nul = open("/dev/null", O_RDWR), i;
-
-        dup2(nul, 0);
-        dup2(p[1], 1);
-        dup2(mfd, 3);
-        for (i = 4; i < 256; i++)
-            close(i);
-        execlp("ffmpeg", "ffmpeg", "-nostdin", "-v", "error", "-f", "ipu", "-i", "/dev/fd/3",
-               "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1", (char *)NULL);
-        _exit(127);
-    }
-    close(mfd);
-    close(p[1]);
-    s->pid = pid;
     s->fd = p[0];
     return 0;
 }
