@@ -15,6 +15,7 @@
  * executable (32-bit, non-PIE, loaded at 0x08048000) maps the same windows at
  * the same addresses before main() runs.
  */
+#ifndef _WIN32          /* Windows: sections of the program, see pc_win32.c */
 #include <errno.h>
 #include <sys/mman.h>
 
@@ -53,3 +54,4 @@ __attribute__((constructor(101))) static void pc_memory_init(void)
         }
     }
 }
+#endif /* !_WIN32 */

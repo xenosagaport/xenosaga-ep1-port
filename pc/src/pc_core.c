@@ -115,6 +115,7 @@ int pcgame_vfprintf(void *stream, const char *format, va_list args)
     return vfprintf(stderr, format, args);
 }
 
+#ifndef _WIN32          /* Windows: crash report in pc_fpu.c, sections in pc_win32.c */
 /* ---- diagnostics: SIGUSR1 (or XENO_PC_DUMP_AFTER=<seconds>) prints the
  * scheduler state and a raw backtrace of the running game thread; feed the
  * addresses to `addr2line -fe build-pc/xenosaga`. ---- */
@@ -256,6 +257,8 @@ __attribute__((constructor)) static void pc_rodata_init(void)
     dl_iterate_phdr(pc_rodata_unprotect, NULL);
 }
 
+#endif /* !_WIN32 */
+
 /* ---- overlay data reset ----
  * On the PS2 loading an overlay rewrites its .data and clears its .bss. The PC
  * executable keeps every overlay resident, so the first snapshot of each
@@ -305,6 +308,7 @@ void pc_ovl_reset(int overlay)
     }
 }
 
+#ifndef _WIN32
 /* ---- sampling profiler: XENO_PC_PROFILE=<file> records the interrupted
  * instruction pointer and host thread id of whichever thread is running,
  * 1000 times per CPU second, and writes them at exit as (eip, tid) pairs
@@ -367,3 +371,4 @@ __attribute__((constructor)) static void pc_prof_init(void)
 }
 
 static void pc_prof_write_now(void) { pc_prof_write(); }
+#endif /* !_WIN32 */

@@ -31,14 +31,12 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifndef _WIN32
-#include <sys/wait.h>
-#endif
 
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
 #include "pc_platform.h"
+#include "pc_proc.h"
 #include "pc_mods.h"
 #include "pc_fbimg.h"
 
@@ -123,42 +121,25 @@ int pc_fbimg_any(void)
  * (up to outlen bytes). Returns the bytes read, or -1 if it failed. */
 static long run_pipe(char *const argv[], const void *in, size_t inlen, void *out, size_t outlen)
 {
-#ifdef _WIN32
-    /* (the Windows build has pc_spawn, pc_win32.c: not wired up here yet) */
-    (void)argv; (void)in; (void)inlen; (void)out; (void)outlen;
-    return -1;
-#else
-    int pin[2] = { -1, -1 }, pout[2], status;
+    int pin[2] = { -1, -1 }, pout[2];
     size_t n = 0;
     pid_t pid;
+#ifndef _WIN32
     void (*old)(int);
+#endif
 
-    if (pipe(pout) < 0)
+    if (pc_proc_pipe(pout) < 0)
         return -1;
-    if (in && pipe(pin) < 0) {
+    if (in && pc_proc_pipe(pin) < 0) {
         close(pout[0]);
         close(pout[1]);
         return -1;
     }
-    pid = fork();
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        int nul = open("/dev/null", O_RDWR);
-
-        dup2(in ? pin[0] : nul, 0);
-        dup2(pout[1], 1);
-        if (in) {
-            close(pin[0]);
-            close(pin[1]);
-        }
-        close(pout[0]);
-        close(pout[1]);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
+    pid = pc_proc_start(argv, (int[]){ pin[0], pout[1] }, 2);
     close(pout[1]);
+#ifndef _WIN32
     old = signal(SIGPIPE, SIG_IGN);
+#endif
     if (in) {
         const uint8_t *p = in;
         size_t off = 0;
@@ -181,10 +162,10 @@ static long run_pipe(char *const argv[], const void *in, size_t inlen, void *out
         n += (size_t)r;
     }
     close(pout[0]);
-    waitpid(pid, &status, 0);
+#ifndef _WIN32
     signal(SIGPIPE, old);
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? (long)n : -1;
 #endif
+    return pc_proc_wait(pid) == 0 ? (long)n : -1;
 }
 
 static int fb_decode(FbFile *f)
@@ -300,11 +281,7 @@ static void fb_dump(uint64_t hash, const uint32_t *px, int w, int h, int ws)
            (unsigned)fb_alpha(px, (size_t)w * h), ws ? "" : " in 4:3 mode");
     if (!dir || !*dir)
         return;
-#ifdef _WIN32
-    mkdir(dir);
-#else
     mkdir(dir, 0755);
-#endif
     snprintf(path, sizeof(path), "%s/%016llx.png", dir, (unsigned long long)hash);
     snprintf(size, sizeof(size), "%dx%d", w, h);
     rgb = malloc((size_t)w * h * 4);

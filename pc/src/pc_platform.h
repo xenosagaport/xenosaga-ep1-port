@@ -19,6 +19,13 @@
 #include <string.h>
 #include <pthread.h>
 
+/* a function the system calls (on Windows with a 4-byte aligned stack) */
+#ifdef _WIN32
+#define PC_HOST_CALLED __attribute__((force_align_arg_pointer))
+#else
+#define PC_HOST_CALLED
+#endif
+
 /* threads the port creates start with IEEE floats (pc_fpu.c) */
 int pc_pthread_create(pthread_t *restrict t, const pthread_attr_t *restrict attr,
                       void *(*fn)(void *), void *restrict arg);
@@ -28,7 +35,11 @@ int pc_pthread_create(pthread_t *restrict t, const pthread_attr_t *restrict attr
 
 extern int pc_trace;
 void pc_stub_hit(const char *subsystem, const char *func, int *once);
+#ifdef __MINGW_PRINTF_FORMAT
+void pc_log(const char *fmt, ...) __attribute__((format(__MINGW_PRINTF_FORMAT, 1, 2)));
+#else
 void pc_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#endif
 
 #define PC_STUB(subsystem) do { static int _pc_once; pc_stub_hit(subsystem, __func__, &_pc_once); } while (0)
 

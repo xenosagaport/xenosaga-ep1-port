@@ -139,11 +139,20 @@ static void dump_threads(const char *why)
          * (a heuristic backtrace; pc code has no frame pointers). addr2line them. */
         if (i != pc_cur && pc_thr[i].state != TS_DORMANT && pc_thr[i].stack) {
             extern char __executable_start[], etext[];
+#ifdef _WIN32
+            unsigned int sp, hi, lo;
+#else
             uintptr_t lo = (uintptr_t)pc_thr[i].stack, hi = lo + PC_THREAD_STACK;
             uintptr_t sp = (uintptr_t)pc_thr[i].ctx.uc_mcontext.gregs[REG_ESP];
+#endif
             char line[600];
             int n = snprintf(line, sizeof(line), "     stack:"), found = 0;
 
+#ifdef _WIN32
+            if (!pc_win_contextstack(&pc_thr[i].ctx, &sp, &hi))
+                continue;
+            lo = sp;
+#endif
             for (; sp >= lo && sp + 4 <= hi && found < 24 && n < (int)sizeof(line) - 12; sp += 4) {
                 uintptr_t v = *(uintptr_t *)sp;
 
@@ -360,11 +369,15 @@ int CreateThread(PcEeThread *param)
             t->state = TS_DORMANT;
             t->entry = (void (*)(void *))param->func;
             t->priority = param->initial_priority;
+#ifdef _WIN32
+            t->stack = t;           /* the fiber brings its own (pc_win32.c) */
+#else
             t->stack = mmap(NULL, PC_THREAD_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (t->stack == MAP_FAILED) {
                 t->state = TS_FREE;
                 return -1;
             }
+#endif
             if (pc_trace)
                 pc_log("CreateThread %d entry %p prio %d", i, param->func, t->priority);
             return i;
@@ -403,7 +416,11 @@ int DeleteThread(int id)
 {
     if (id <= 1 || id >= PC_MAX_THREAD || pc_thr[id].state != TS_DORMANT)
         return -1;
+#ifdef _WIN32
+    pc_win_freecontext(&pc_thr[id].ctx);
+#else
     munmap(pc_thr[id].stack, PC_THREAD_STACK);
+#endif
     pc_thr[id].state = TS_FREE;
     return id;
 }

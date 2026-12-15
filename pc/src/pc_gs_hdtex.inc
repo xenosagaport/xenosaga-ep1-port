@@ -169,6 +169,16 @@ static int hd_parse(const char *fn, HdName *o)
     return (bits & 63) == PSMT8 || (bits & 63) == PSMT4 || ((bits & 63) == PSMCT32 && !o->ch);   /* the formats looked up */
 }
 
+static int hd_type(const struct dirent *e)
+{
+#ifdef _WIN32
+    (void)e;
+    return DT_UNKNOWN;                  /* mingw-w64's dirent has no d_type */
+#else
+    return e->d_type;
+#endif
+}
+
 static void hd_scan(const char *dir, int depth)
 {
     DIR *d = opendir(dir);
@@ -185,7 +195,7 @@ static void hd_scan(const char *dir, int depth)
         if (e->d_name[0] == '.')
             continue;
         snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-        if (e->d_type == DT_DIR || (e->d_type == DT_UNKNOWN && !stat(path, &sb) && S_ISDIR(sb.st_mode))) {
+        if (hd_type(e) == DT_DIR || (hd_type(e) == DT_UNKNOWN && !stat(path, &sb) && S_ISDIR(sb.st_mode))) {
             if (depth < 8)
                 hd_scan(path, depth + 1);
             continue;
@@ -1842,11 +1852,7 @@ static const char *hdtex_init(void)
     if (getenv("XENO_PC_TEXTURE_DUMP_ALSO"))
         snprintf(hd_dump_also, sizeof(hd_dump_also), "%s", getenv("XENO_PC_TEXTURE_DUMP_ALSO"));
     if (hd_dump_dir)
-#ifdef _WIN32
-        mkdir(hd_dump_dir);
-#else
         mkdir(hd_dump_dir, 0755);
-#endif
     if (!hd_nnames)
         return "";
     if (!SDL_GL_ExtensionSupported("GL_ARB_bindless_texture")) {

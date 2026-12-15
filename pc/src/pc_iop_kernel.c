@@ -309,7 +309,15 @@ void *iop_AllocSysMemory(int mode, unsigned int size, void *address)
     return p;
 }
 
-int iop_FreeSysMemory(void *p) { free(p); return 0; }
+int iop_FreeSysMemory(void *p)
+{
+#ifdef _WIN32
+    _aligned_free(p);           /* Windows has no free() for aligned memory */
+#else
+    free(p);
+#endif
+    return 0;
+}
 int iop_QueryMaxFreeMemSize(void) { return 0x100000; }
 int iop_RegisterLibraryEntries(void *library) { (void)library; return 0; }
 
@@ -628,6 +636,9 @@ static void settle(void)
 static void *iop_main(void *unused)
 {
     (void)unused;
+#ifdef _WIN32
+    pc_win_audio_thread();
+#endif
     pc_spu2_open();
     iop_SsdStart(0, NULL);
     iop_start();

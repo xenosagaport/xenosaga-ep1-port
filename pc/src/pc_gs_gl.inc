@@ -22,6 +22,9 @@
 #include <SDL2/SDL.h>
 #define GL_GLEXT_PROTOTYPES 0
 #include <GL/glcorearb.h>
+#ifdef DrawState         /* windows.h, which glcorearb.h includes */
+#undef DrawState
+#endif
 
 int gs_gl, gs_sw_off;
 
@@ -448,6 +451,17 @@ static int gsgl_context_try(void);
  * merged into one draw. Off on NVIDIA; XENO_PC_GL_HDSPLIT=0/1 overrides. */
 static int gl_hd_split = 1;
 
+/* Before every SDL_CreateWindow with SDL_WINDOW_OPENGL: the colour depth. SDL
+ * asks for 3+3+2 bits at least, and on Windows, where the window's format is
+ * chosen here and for good, a driver may take that literally (RGBA4444). Both
+ * windows get the same, as their contexts share objects. */
+void gsgl_window_format(void)
+{
+    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+}
+
 int gsgl_context(void)
 {
     int ok = gsgl_context_try();
@@ -463,10 +477,12 @@ static int gsgl_context_try(void)
 {
     if (gl_ctx_ready)
         return 1;
+#ifndef _WIN32
     /* X11 first: without the 32-bit egl-wayland library of NVIDIA's driver a
      * Wayland window gets Mesa's software rasterizer (llvmpipe) */
     if (!getenv("SDL_VIDEODRIVER") || !*getenv("SDL_VIDEODRIVER"))
         SDL_SetHint(SDL_HINT_VIDEODRIVER, "x11,wayland");
+#endif
     if (!SDL_WasInit(SDL_INIT_VIDEO) && SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
         pc_log("gsgl: SDL video: %s", SDL_GetError());
         return 0;
@@ -475,6 +491,7 @@ static int gsgl_context_try(void)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, getenv("XENO_PC_GL_DEBUG") ? SDL_GL_CONTEXT_DEBUG_FLAG : 0);
+    gsgl_window_format();
     gl_win = SDL_CreateWindow("gsgl", 0, 0, 64, 64, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
     if (!gl_win || !(gl_ctx = SDL_GL_CreateContext(gl_win))) {
         pc_log("gsgl: no OpenGL 4.3 core context: %s", SDL_GetError());
