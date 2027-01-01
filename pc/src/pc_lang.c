@@ -8,8 +8,14 @@
 #include "pc_lang.h"
 #include "pc_lang_json.h"
 
-extern const struct PcLangString __start_pc_lstr[] __attribute__((weak));
-extern const struct PcLangString __stop_pc_lstr[] __attribute__((weak));
+/* struct PcLangString as the game objects lay it out: their pointers are 32-bit
+ * in the x86-64 build too (README "64-bit build"). */
+struct LangRecord {
+    uint32_t file, func, sym, ptr, cap;
+};
+
+extern const struct LangRecord __start_pc_lstr[] __attribute__((weak));
+extern const struct LangRecord __stop_pc_lstr[] __attribute__((weak));
 
 static uint32_t crc32(const char *p, size_t n)
 {
@@ -104,7 +110,7 @@ static int match_entry(const Json *j, struct Entry *e, struct Write **writes,
                        size_t *count, size_t *cap)
 {
     const char *crc = pc_json_str(j, "source_crc32"), *hex = pc_json_str(j, "data");
-    const struct PcLangString *r;
+    const struct LangRecord *r;
     unsigned int offset, slot, expected;
     size_t i, n;
 
@@ -135,10 +141,10 @@ static int match_entry(const Json *j, struct Entry *e, struct Write **writes,
         char *p;
         unsigned int room;
 
-        if (strcmp(e->file, r->file) || !same(e->sym, r->sym) ||
-            (!e->sym && !same(e->func, r->func)) || offset >= r->cap)
+        if (strcmp(e->file, PC_GPTR(r->file)) || !same(e->sym, PC_GPTR(r->sym)) ||
+            (!e->sym && !same(e->func, PC_GPTR(r->func))) || offset >= r->cap)
             continue;
-        p = r->ptr + offset;
+        p = (char *)PC_GPTR(r->ptr) + offset;
         if (!original_matches(p, r->cap - offset, expected))
             continue;
         room = slot < r->cap - offset ? slot : r->cap - offset;

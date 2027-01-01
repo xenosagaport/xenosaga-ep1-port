@@ -42,6 +42,28 @@ const char *pc_game_dir(void);
 const char *pc_iso_path(void);
 const char *pc_cdvd_loose_path(unsigned int lba);
 
+/* Memory the game code can address. The 64-bit build runs the game (and the
+ * IOP sound driver) as x32 code, whose pointers are 32 bits and whose stack
+ * pointer arithmetic is 32-bit too: everything it is handed -- buffers, thread
+ * stacks, strings -- must lie below 4 GB (pc_memory.c, MAP_32BIT: below 2 GB).
+ * In the i386 build these are plain allocations. */
+void *pc_low_alloc(size_t size);            /* zeroed, page-aligned */
+void pc_low_free(void *p, size_t size);
+/* pthread_create for a thread that runs game or IOP code (low stack). */
+int pc_pthread_create_game(pthread_t *t, void *(*fn)(void *), void *arg);
+/* A game structure's pointer member: 32 bits in both builds. */
+#define PC_GPTR(p) ((void *)(uintptr_t)(p))
+#define PC_GADDR(p) ((uint32_t)(uintptr_t)(p))
+
+/* Saved-context register slots (ucontext gregs) of the host ISA. */
+#ifdef __x86_64__
+#define PC_REG_IP REG_RIP
+#define PC_REG_SP REG_RSP
+#else
+#define PC_REG_IP REG_EIP
+#define PC_REG_SP REG_ESP
+#endif
+
 /* 128-bit game value passed by value (mode(TI) quadword on the EE). */
 typedef pc_v4u pc_quad;
 

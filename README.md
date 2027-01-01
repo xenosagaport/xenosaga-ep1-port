@@ -7,7 +7,7 @@
 > decompilation questions and contributions there, not here.
 
 The history of this repository is the decompilation's own history (unchanged,
-with its original authors), followed by one commit that adds the PC port:
+with its original authors), followed by the commits that add the PC port:
 `pc/` (the PC layer: renderer, audio, input, movies, Event Theatre, launcher),
 `xmod/` (options such as difficulty and battle speed) and small hooks in
 `src/`. `git diff 6e222e2` shows everything the port adds.
@@ -22,14 +22,16 @@ the parts of the game the port needs are read from it at start-up.
 Anthropic, through Claude Code). The decompilation is also developed with AI
 assistance.
 
-Ready-to-play Linux builds (one launcher for Episode I and II) are at
-https://github.com/xenosagaport/xenosaga-trilogy-port.
+Ready-to-play Linux builds (one launcher for Episode I, II and III) are at
+https://github.com/xenosagaport/xenosaga-trilogy-port. The source of the other
+ports: [Episode II](https://github.com/xenosagaport/xenosaga-ep2-port),
+[Episode III](https://github.com/xenosagaport/xenosaga-ep3-port).
 
 ## License
 
 The PC port's own code is free software: you can redistribute it and/or modify
 it under the terms of the **GNU General Public License, version 3 or (at your
-option) any later version**. See [LICENSE](LICENSE). Copyright (C) 2026
+option) any later version**. See [LICENSE](LICENSE). Copyright (C) 2026-2027
 xenosagaport. This covers:
 
 - everything under `pc/` and `xmod/`, and `tools/mod/`;
@@ -41,7 +43,8 @@ Not covered by this licence:
 - **The decompilation itself** (everything from the OpokXeno history up to
   commit 6e222e2): it has no licence file of its own and remains its authors'.
   Ask them about using it.
-- Third-party files with their own licences: `pc/src/stb_image.h` (public
+- Third-party files with their own licences: `pc/third_party/libchdr`
+  (BSD-3-Clause, with its decoders' own licences in its `deps/`), `pc/src/stb_image.h` (public
   domain / MIT), the Noto Sans glyphs in `pc/src/pc_theatre_font.inc` and the
   launcher font (SIL Open Font License 1.1).
 - Xenosaga itself, its game data and its trademarks.

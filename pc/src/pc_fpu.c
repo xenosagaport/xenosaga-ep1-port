@@ -42,6 +42,21 @@
 
 #undef pthread_create
 
+#ifdef __x86_64__
+/* The x86-64 signal frame's FPU state: the FXSAVE image (asm/sigcontext.h
+ * struct _fpstate_64), 16 xmm registers. */
+struct pc_fx32 {
+    uint16_t cw, sw, tag, fop;
+    uint64_t rip, rdp;
+    uint32_t mxcsr, mxcsr_mask;
+    uint32_t st[8][4];
+    uint32_t xmm[16][4];
+};
+_Static_assert(offsetof(struct pc_fx32, mxcsr) == 24, "fpstate layout");
+_Static_assert(offsetof(struct pc_fx32, xmm) == 160, "fpstate layout");
+#define FX_OK(fx) ((fx) != NULL)
+#define REG_IP REG_RIP
+#else
 /* The i386 signal frame's FPU state (asm/sigcontext.h struct _fpstate_32,
  * which cannot be included next to glibc's signal.h). */
 struct pc_fx32 {
@@ -55,6 +70,9 @@ struct pc_fx32 {
 };
 _Static_assert(offsetof(struct pc_fx32, mxcsr) == 136, "fpstate layout");
 _Static_assert(offsetof(struct pc_fx32, xmm) == 272, "fpstate layout");
+#define FX_OK(fx) ((fx) != NULL && (fx)->magic == 0)
+#define REG_IP REG_EIP
+#endif
 
 #define MX_FLAGS 0x3fu
 #define MX_DAZ (1u << 6)
@@ -173,12 +191,18 @@ static double d_arith(int op, double x, double y)
 
 /* ---- decoding the faulting SSE instruction ---- */
 
+#ifdef __x86_64__
+static const int gpr_slot[16] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                  REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
+#else
 static const int gpr_slot[8] = { REG_EAX, REG_ECX, REG_EDX, REG_EBX, REG_ESP, REG_EBP, REG_ESI, REG_EDI };
+#endif
 
 typedef struct {
     int pfx;        /* mandatory prefix: 0, 0x66, 0xf2, 0xf3 */
     int op, reg, rm, mem, imm, len;
-    uint32_t addr;
+    int w;          /* REX.W (x86-64): 64-bit integer operand */
+    uintptr_t addr;
 } Insn;
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -187,55 +211,73 @@ static int decode(const uint8_t *p, const greg_t *g, Insn *d)
 {
     const uint8_t *s = p;
     int rep = 0, o66 = 0, modrm, mod;
+    int rex = 0, a32 = 0, riprel = 0;
+    uintptr_t a = 0;
 
     for (;; p++) {
         if (*p == 0x66)
             o66 = 1;
         else if (*p == 0xf2 || *p == 0xf3)
             rep = *p;
+#ifdef __x86_64__
+        else if (*p == 0x67)
+            a32 = 1;            /* address-size override: x32 game code addresses with 32-bit registers */
+#endif
         else
             break;
     }
+#ifdef __x86_64__
+    if ((*p & 0xf0) == 0x40)
+        rex = *p++;
+#endif
     if (*p++ != 0x0f)
         return 0;
     d->pfx = rep ? rep : o66 ? 0x66 : 0;
     d->op = *p++;
     modrm = *p++;
     mod = modrm >> 6;
-    d->reg = (modrm >> 3) & 7;
-    d->rm = modrm & 7;
+    d->reg = ((modrm >> 3) & 7) | (rex & 4 ? 8 : 0);
+    d->rm = (modrm & 7) | (rex & 1 ? 8 : 0);
+    d->w = (rex & 8) != 0;
     d->mem = mod != 3;
     d->addr = 0;
     if (d->mem) {
-        uint32_t a = 0;
-
-        if (d->rm == 4) {
-            int sib = *p++, idx = (sib >> 3) & 7, base = sib & 7;
+        if ((modrm & 7) == 4) {
+            int sib = *p++, idx = ((sib >> 3) & 7) | (rex & 2 ? 8 : 0), base = (sib & 7) | (rex & 1 ? 8 : 0);
 
             if (idx != 4)
-                a += (uint32_t)g[gpr_slot[idx]] << (sib >> 6);
-            if (base == 5 && mod == 0) {
-                a += rd32(p);
+                a += (uintptr_t)g[gpr_slot[idx]] << (sib >> 6);
+            if ((base & 7) == 5 && mod == 0) {
+                a += (uintptr_t)(intptr_t)(int32_t)rd32(p);
                 p += 4;
             } else
-                a += (uint32_t)g[gpr_slot[base]];
-        } else if (d->rm == 5 && mod == 0) {
-            a = rd32(p);
+                a += (uintptr_t)g[gpr_slot[base]];
+        } else if ((modrm & 7) == 5 && mod == 0) {
+            a = (uintptr_t)(intptr_t)(int32_t)rd32(p);
             p += 4;
+#ifdef __x86_64__
+            riprel = 1;         /* relative to the end of the instruction */
+#endif
         } else
-            a = (uint32_t)g[gpr_slot[d->rm]];
+            a = (uintptr_t)g[gpr_slot[d->rm]];
         if (mod == 1)
-            a += (uint32_t)(int32_t)(int8_t)*p++;
+            a += (uintptr_t)(intptr_t)(int8_t)*p++;
         else if (mod == 2) {
-            a += rd32(p);
+            a += (uintptr_t)(intptr_t)(int32_t)rd32(p);
             p += 4;
         }
-        d->addr = a;
     }
     d->imm = 0;
     if (d->op == 0xc2)
         d->imm = *p++;
     d->len = (int)(p - s);
+    if (d->mem) {
+        if (riprel)
+            a += (uintptr_t)p;
+        if (a32 || sizeof(uintptr_t) == 4)
+            a = (uint32_t)a;
+        d->addr = a;
+    }
     return 1;
 }
 
@@ -311,7 +353,17 @@ static int emulate(ucontext_t *uc, struct pc_fx32 *fx, const Insn *d)
             return 0;
         if (op == 0x2d)
             v = nearbyint(v);
+#ifdef __x86_64__
+        if (d->w) {                                 /* 64-bit destination: saturate to int64 */
+            int64_t r = v != v || v >= 9223372036854775807.0 ? INT64_MAX
+                        : v <= -9223372036854775808.0 ? INT64_MIN : (int64_t)v;
+
+            g[gpr_slot[d->reg]] = (greg_t)r;
+        } else                                      /* a 32-bit destination clears the upper half */
+            g[gpr_slot[d->reg]] = (greg_t)(uint32_t)sat_int(v);
+#else
         g[gpr_slot[d->reg]] = (greg_t)sat_int(v);
+#endif
         return 1;
     }
     case 0x5a:
@@ -367,10 +419,10 @@ static int emulate(ucontext_t *uc, struct pc_fx32 *fx, const Insn *d)
 /* ---- trap handlers ---- */
 
 #define LOG_SITES 512
-static uint32_t logged[LOG_SITES];
+static uintptr_t logged[LOG_SITES];
 static int nlogged;
 
-static void log_site(uint32_t eip, const char *what)
+static void log_site(uintptr_t eip, const char *what)
 {
     int i;
 
@@ -381,7 +433,7 @@ static void log_site(uint32_t eip, const char *what)
             return;
     if (nlogged < LOG_SITES)
         logged[nlogged++] = eip;
-    fprintf(stderr, "[pc] fpu: %s at %#x (trap %lu)\n", what, eip, fpu_traps);
+    fprintf(stderr, "[pc] fpu: %s at %#lx (trap %lu)\n", what, (unsigned long)eip, fpu_traps);
 }
 
 static void chain(struct sigaction *old, int sig, siginfo_t *si, void *ucv)
@@ -404,10 +456,10 @@ static void fpe_handler(int sig, siginfo_t *si, void *ucv)
     ucontext_t *uc = ucv;
     struct pc_fx32 *fx = (struct pc_fx32 *)uc->uc_mcontext.fpregs;
     greg_t *g = uc->uc_mcontext.gregs;
-    uint32_t eip = (uint32_t)g[REG_EIP];
+    uintptr_t eip = (uintptr_t)g[REG_IP];
     Insn d;
 
-    if (!fx || fx->magic != 0 || !(fx->mxcsr & MX_FLAGS & ~(fx->mxcsr >> 7))) {
+    if (!FX_OK(fx) || !(fx->mxcsr & MX_FLAGS & ~(fx->mxcsr >> 7))) {
         chain(&old_fpe, sig, si, ucv);              /* not an SSE float trap */
         return;
     }
@@ -417,10 +469,10 @@ static void fpe_handler(int sig, siginfo_t *si, void *ucv)
         log_site(eip, "other thread masked");
         return;
     }
-    if (eip >= (uint32_t)(uintptr_t)__executable_start && eip < (uint32_t)(uintptr_t)etext &&
-        decode((const uint8_t *)(uintptr_t)eip, g, &d) && emulate(uc, fx, &d)) {
+    if (eip >= (uintptr_t)__executable_start && eip < (uintptr_t)etext &&
+        decode((const uint8_t *)eip, g, &d) && emulate(uc, fx, &d)) {
         fx->mxcsr &= ~MX_FLAGS;
-        g[REG_EIP] = (greg_t)(eip + d.len);
+        g[REG_IP] = (greg_t)(eip + d.len);
         log_site(eip, "PS2 result");
         return;
     }
@@ -440,7 +492,7 @@ static void trap_handler(int sig, siginfo_t *si, void *ucv)
     if (step_pending) {
         step_pending = 0;
         uc->uc_mcontext.gregs[REG_EFL] &= ~EFL_TF;
-        if (fx && fx->magic == 0)
+        if (FX_OK(fx))
             fx->mxcsr = (fx->mxcsr & ~MX_TRAPS & ~MX_FLAGS);
         return;
     }
@@ -462,12 +514,12 @@ static void segv_handler(int sig, siginfo_t *si, void *ucv)
     ucontext_t *uc = ucv;
     struct pc_fx32 *fx = (struct pc_fx32 *)uc->uc_mcontext.fpregs;
     greg_t *g = uc->uc_mcontext.gregs;
-    uint32_t eip = (uint32_t)g[REG_EIP];
+    uintptr_t eip = (uintptr_t)g[REG_IP];
     Insn d;
 
-    if (si->si_code == SI_KERNEL && fx && fx->magic == 0 &&
-        eip >= (uint32_t)(uintptr_t)__executable_start && eip < (uint32_t)(uintptr_t)etext &&
-        decode((const uint8_t *)(uintptr_t)eip, g, &d) && d.mem && (d.addr & 15) && d.addr >= 0x1000) {
+    if (si->si_code == SI_KERNEL && FX_OK(fx) &&
+        eip >= (uintptr_t)__executable_start && eip < (uintptr_t)etext &&
+        decode((const uint8_t *)eip, g, &d) && d.mem && (d.addr & 15) && d.addr >= 0x1000) {
         int load = -1;
 
         if ((d.pfx == 0 || d.pfx == 0x66) && (d.op == 0x28 || d.op == 0x29))
@@ -479,7 +531,7 @@ static void segv_handler(int sig, siginfo_t *si, void *ucv)
                 memcpy(fx->xmm[d.reg], (const void *)(uintptr_t)d.addr, 16);
             else
                 memcpy((void *)(uintptr_t)d.addr, fx->xmm[d.reg], 16);
-            g[REG_EIP] = (greg_t)(eip + d.len);
+            g[REG_IP] = (greg_t)(eip + d.len);
             fpu_unaligned++;
             log_site(eip, "unaligned 16-byte move");
             return;

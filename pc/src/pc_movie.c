@@ -12,7 +12,8 @@
  * mods/Original/movies/: pc_mods.c; XENO_PC_MOVIE_DIR searches one folder
  * instead) replaces \DATA\MOVIE\MPEG2\<NAME>.PSS. Without a replacement the original
  * PSS is read from the disc image (ffmpeg's subfile protocol over the byte
- * range the game's own file table gives).
+ * range the game's own file table gives; from a .chd image, pc_disc_feed
+ * pipes that range to ffmpeg's stdin).
  *
  * ffmpeg writes raw RGBA frames to one pipe and 48 kHz s16 stereo to another;
  * a reader thread drains each. The audio is mixed into the SPU2 output
@@ -33,6 +34,7 @@
 #include <unistd.h>
 
 #include "pc_platform.h"
+#include "pc_disc.h"
 #include "pc_movie.h"
 #include "pc_movie_subs.h"
 #include "pc_mods.h"
@@ -93,25 +95,37 @@ static int alive(void)
 
 /* ---- running ffmpeg / ffprobe ---- */
 
+/* A movie on a .chd image: ffmpeg reads it as "pipe:0", fed from the image. */
+static struct { char path[1024]; uint64_t start, end; int on; } feed;
+
+/* The stdin of an ffmpeg/ffprobe child: the movie feed, else /dev/null. */
+static int child_stdin(void)
+{
+    return feed.on ? pc_disc_feed(feed.path, feed.start, feed.end) : open("/dev/null", O_RDONLY | O_CLOEXEC);
+}
+
 /* Runs argv with stdout captured into out (NUL-terminated). Returns the exit status or -1. */
 static int run_capture(char *const argv[], char *out, size_t size)
 {
-    int p[2], status;
+    int p[2], status, in;
     size_t n = 0;
     pid_t pid;
 
-    if (pipe(p) < 0)
+    if ((in = child_stdin()) < 0)
         return -1;
+    if (pipe(p) < 0) {
+        close(in);
+        return -1;
+    }
     pid = fork();
     if (pid < 0) {
         close(p[0]);
         close(p[1]);
+        close(in);
         return -1;
     }
     if (pid == 0) {
-        int nul = open("/dev/null", O_RDWR);
-
-        dup2(nul, 0);
+        dup2(in, 0);
         dup2(p[1], 1);
         close(p[0]);
         close(p[1]);
@@ -119,6 +133,7 @@ static int run_capture(char *const argv[], char *out, size_t size)
         _exit(127);
     }
     close(p[1]);
+    close(in);
     for (;;) {
         ssize_t r = read(p[0], out + n, size - 1 - n);
 
@@ -295,7 +310,7 @@ static void *audio_reader(void *unused)
  * interleaved in blocks. ffmpeg does not recognise it, so it is demuxed and
  * decoded here, straight from the disc image.
  */
-static struct { int fd; uint64_t start, end; } pss;
+static struct { PcDisc *disc; uint64_t start, end; } pss;
 
 static const int pss_filter[5][2] = { { 0, 0 }, { 60, 0 }, { 115, -52 }, { 98, -55 }, { 122, -60 } };
 
@@ -396,7 +411,7 @@ static void *pss_audio_reader(void *unused)
             need = 65536 + 8192 - have;
             if ((uint64_t)need > pss.end - pos)
                 need = (int)(pss.end - pos);
-            r = pread(pss.fd, win + have, need, (off_t)pos);
+            r = pc_disc_pread(pss.disc, win + have, (size_t)need, pos);
             if (r <= 0)
                 break;
             have += (int)r;
@@ -523,8 +538,8 @@ void pc_movie_close(void)
     pthread_join(mv.vthread, NULL);
     if (mv.has_audio)
         pthread_join(mv.athread, NULL);
-    if (pss.fd >= 0) close(pss.fd);
-    pss.fd = -1;
+    pc_disc_close(pss.disc);
+    pss.disc = NULL;
     if (mv.vfd >= 0) close(mv.vfd);
     if (mv.afd >= 0) close(mv.afd);
     mv.vfd = mv.afd = -1;
@@ -554,13 +569,14 @@ void pc_movie_close(void)
 int pc_movie_open(const char *name, unsigned int lbn, int size)
 {
     char base[64], input[1024], vrate[32];
-    int vp[2], ap[2] = { -1, -1 }, i, subs;
+    int vp[2], ap[2] = { -1, -1 }, i, subs, in;
     pid_t pid;
 
     pc_movie_close();
     movie_base(name, base, sizeof(base));
     subs = pc_movie_subs_start(strcasestr(name, ".ipu") ? NULL : base);
-    pss.fd = -1;
+    pss.disc = NULL;
+    feed.on = 0;
     {   /* Event Theatre: notes the pre-rendered scenes seen in this playthrough,
          * and skips the movies inside an in-game theatre scene */
         extern int pc_theatre_movie_opened(const char *path);
@@ -587,30 +603,42 @@ int pc_movie_open(const char *name, unsigned int lbn, int size)
         pss.end = pss.start + (unsigned int)size;
         if (loose)
             snprintf(input, sizeof(input), "%s", loose);
-        else
+        else if (pc_disc_path_is_chd(iso)) {
+            snprintf(feed.path, sizeof(feed.path), "%s", iso);
+            feed.start = pss.start;
+            feed.end = pss.end;
+            feed.on = 1;
+            snprintf(input, sizeof(input), "pipe:0");
+        } else
             snprintf(input, sizeof(input), "subfile,,start,%llu,end,%llu,,:%s",
                      (unsigned long long)pss.start, (unsigned long long)pss.end, iso);
         /* PS2 sound demuxed by hand only for MPEG program streams (PSS),
          * not for the silent IPU logo streams */
         if (!strcasestr(name, ".ipu"))
-            pss.fd = open(iso, O_RDONLY);
+            pss.disc = pc_disc_open(iso);
     }
     if (probe(input) != 0) {
         pc_log("movie: %s: ffprobe cannot read %s (is ffmpeg installed?); skipped", name, input);
         return -1;
     }
-    if (pipe(vp) < 0 || (mv.has_audio && pipe(ap) < 0))
+    if ((in = child_stdin()) < 0)
         return -1;
-    mv.pss_audio = !mv.has_audio && pss.fd >= 0;   /* PS2 sound ffmpeg cannot see */
+    if (pipe(vp) < 0 || (mv.has_audio && pipe(ap) < 0)) {
+        close(in);
+        return -1;
+    }
+    mv.pss_audio = !mv.has_audio && pss.disc;   /* PS2 sound ffmpeg cannot see */
     snprintf(vrate, sizeof(vrate), "%d", 48000);
     pid = fork();
-    if (pid < 0)
+    if (pid < 0) {
+        close(in);
         return -1;
+    }
     if (pid == 0) {
         char *argv[40];
-        int n = 0, nul = open("/dev/null", O_RDWR);
+        int n = 0;
 
-        dup2(nul, 0);
+        dup2(in, 0);
         dup2(vp[1], 1);
         if (mv.has_audio)
             dup2(ap[1], 3);
@@ -641,6 +669,7 @@ int pc_movie_open(const char *name, unsigned int lbn, int size)
         _exit(127);
     }
     close(vp[1]);
+    close(in);
     if (mv.has_audio)
         close(ap[1]);
     mv.pid = pid;
@@ -675,7 +704,7 @@ int pc_movie_open(const char *name, unsigned int lbn, int size)
     if (pc_trace || getenv("XENO_PC_MOVIE_LOG"))
         pc_log("movie: input %s", input);
     pc_log("movie: %s from %s: %dx%d, %.3f fps, aspect %.3f, %s", base,
-           strncmp(input, "subfile,", 8) == 0 ? "the disc" : input, mv.width, mv.height, mv.fps, mv.aspect,
+           strncmp(input, "subfile,", 8) == 0 || feed.on ? "the disc" : input, mv.width, mv.height, mv.fps, mv.aspect,
            mv.pss_audio ? "PS2 sound" : mv.has_audio ? "with sound" : "silent");
     return 0;
 }
@@ -832,8 +861,14 @@ void pc_movie_mix(int16_t *out, int n)
     mv.ring_read = (mv.ring_read + take * 4) % AUDIO_RING;
     mv.ring_fill -= take * 4;
     mv.played += take;
-    /* the stream has run dry at its end: let the clock run on so the last frames show */
-    if (take < n && mv.aud_eof)
+    /* the stream has run dry at its end: let the clock run on so the last
+     * frames show. Also when the sound track is shorter than the picture
+     * (PROLOGUE: 0.9 s): ffmpeg keeps the sound pipe open until it has
+     * written all the frames, which wait for this clock, so the sound never
+     * reaches its end -- the movie stopped on its last black frame for good
+     * (issue #8).
+     * No sound left while the picture queue is full means the sound is over. */
+    if (take < n && (mv.aud_eof || (mv.count == MOVIE_SLOTS && mv.played > 0)))
         mv.played += n - take;
     if (take)
         pthread_cond_broadcast(&mv.cond);

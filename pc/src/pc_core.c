@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <time.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include "pc_platform.h"
 #include "pc_lang.h"
@@ -17,11 +18,19 @@ int pc_ovl_current = 2;
 int _gp;
 
 /* newlib's struct _reent as the game sees it (ov11 mini_g.c): +0xC stderr. */
+#ifdef __x86_64__
+static struct {
+    unsigned char unmodeled_00[0xC];
+    uint32_t stderr_file;           /* a game (32-bit) pointer */
+} pc_reent;
+uint32_t pcgame_impure_ptr;         /* &pc_reent, set below */
+#else
 static struct {
     unsigned char unmodeled_00[0xC];
     void *stderr_file;
 } pc_reent;
 void *pcgame_impure_ptr = &pc_reent;
+#endif
 
 __attribute__((constructor)) static void pc_core_init(void)
 {
@@ -29,7 +38,12 @@ __attribute__((constructor)) static void pc_core_init(void)
 
     pc_trace = t && *t && *t != '0';
     pc_vu0.vf[0][3] = 1.0f;
+#ifdef __x86_64__
+    pcgame_impure_ptr = PC_GADDR(&pc_reent);
+    pc_reent.stderr_file = PC_GADDR(stderr);    /* only handed back to pcgame_vfprintf, which ignores it */
+#else
     pc_reent.stderr_file = stderr;
+#endif
     setvbuf(stdout, NULL, _IOLBF, 0);   /* game printf lines in order with [pc] logs, even in a pipe */
     pc_log("Xenosaga Episode I PC port (step 2 build): platform layer up, game main() next");
 }
@@ -94,7 +108,10 @@ const char *pc_iso_path(void)
 {
     const char *p = getenv("XENO_ISO");
 
-    return p && *p ? p : "game/disc.iso";
+    if (p && *p)
+        return p;
+    /* the default image may be a .chd instead (pc_disc.c) */
+    return access("game/disc.iso", R_OK) != 0 && access("game/disc.chd", R_OK) == 0 ? "game/disc.chd" : "game/disc.iso";
 }
 
 /* ---- newlib functions glibc lacks, or that take newlib's FILE ---- */
@@ -114,6 +131,83 @@ int pcgame_vfprintf(void *stream, const char *format, va_list args)
     (void)stream;           /* newlib FILE *: always stderr in the game */
     return vfprintf(stderr, format, args);
 }
+
+#ifdef __x86_64__
+/* ---- the C library as x32 game code calls it (64-bit build) ----
+ * The game objects call these instead of the libc names (the link renames
+ * them, pc/tools/x32_syms.txt). x32 code passes pointers zero-extended, but a
+ * 32-bit size_t in a register whose upper half is undefined, and its va_list
+ * holds 32-bit pointers; getenv's strings live high and are copied low. */
+typedef struct { uint32_t gp_offset, fp_offset, overflow_arg_area, reg_save_area; } PcX32Va;
+
+#define VA_FROM_X32(v, x) do { \
+        struct { unsigned int gp, fp; void *ov, *rs; } *o_ = (void *)(v); \
+        o_->gp = (x)->gp_offset; \
+        o_->fp = (x)->fp_offset; \
+        o_->ov = PC_GPTR((x)->overflow_arg_area); \
+        o_->rs = PC_GPTR((x)->reg_save_area); \
+    } while (0)
+
+void *pcx32_memcpy(void *d, const void *s, uint32_t n) { return memcpy(d, s, n); }
+void *pcx32_memset(void *d, int c, uint32_t n) { return memset(d, c, n); }
+int pcx32_memcmp(const void *a, const void *b, uint32_t n) { return memcmp(a, b, n); }
+void pcx32_bcopy(const void *s, void *d, uint32_t n) { memmove(d, s, n); }
+char *pcx32_strncpy(char *d, const char *s, uint32_t n) { return strncpy(d, s, n); }
+int pcx32_strncmp(const char *a, const char *b, uint32_t n) { return strncmp(a, b, n); }
+
+int pcx32_vprintf(const char *format, const PcX32Va *ap)
+{
+    va_list v;
+
+    VA_FROM_X32(v, ap);
+    return vprintf(format, v);
+}
+
+int pcx32_vsprintf(char *out, const char *format, const PcX32Va *ap)
+{
+    va_list v;
+
+    VA_FROM_X32(v, ap);
+    return vsprintf(out, format, v);
+}
+
+int pcx32_vfprintf(void *stream, const char *format, const PcX32Va *ap)
+{
+    va_list v;
+
+    VA_FROM_X32(v, ap);
+    return pcgame_vfprintf(stream, format, v);
+}
+
+char *pcx32_getenv(const char *name)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct { char *name, *value; } cache[64];
+    const char *v = getenv(name);
+    char *r = NULL;
+    int i;
+
+    if (!v)
+        return NULL;
+    pthread_mutex_lock(&lock);
+    for (i = 0; i < 64 && cache[i].name; i++)
+        if (!strcmp(cache[i].name, name) && !strcmp(cache[i].value, v)) {
+            r = cache[i].value;
+            break;
+        }
+    if (!r && i < 64) {
+        size_t nl = strlen(name) + 1, vl = strlen(v) + 1;
+        char *p = pc_low_alloc(nl + vl);
+
+        if (p) {
+            cache[i].name = memcpy(p, name, nl);
+            r = cache[i].value = memcpy(p + nl, v, vl);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+#endif
 
 /* ---- diagnostics: SIGUSR1 (or XENO_PC_DUMP_AFTER=<seconds>) prints the
  * scheduler state and a raw backtrace of the running game thread; feed the
@@ -186,8 +280,8 @@ static void pc_crash_signal(int sig, siginfo_t *info, void *uc_)
 
     signal(sig, SIG_DFL);
     fprintf(stderr, "\n[pc] *** crash: signal %d (%s) at address %p, instruction %p (host thread %ld) ***\n",
-            sig, strsignal(sig), info->si_addr, (void *)uc->uc_mcontext.gregs[REG_EIP], (long)gettid());
-    frames[0] = (void *)uc->uc_mcontext.gregs[REG_EIP];
+            sig, strsignal(sig), info->si_addr, (void *)uc->uc_mcontext.gregs[PC_REG_IP], (long)gettid());
+    frames[0] = (void *)uc->uc_mcontext.gregs[PC_REG_IP];
     n = backtrace(frames + 1, 39) + 1;
     fputs("[pc] backtrace:", stderr);
     for (i = 0; i < n; i++)
@@ -330,7 +424,7 @@ static void pc_prof_handler(int sig, siginfo_t *si, void *uc)
         return;
     n = __atomic_fetch_add(&pc_prof_n, 1, __ATOMIC_RELAXED);
     if (n < PC_PROF_MAX) {
-        pc_prof_buf[2 * n] = (uint32_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_EIP];
+        pc_prof_buf[2 * n] = (uint32_t)((ucontext_t *)uc)->uc_mcontext.gregs[PC_REG_IP];
         pc_prof_buf[2 * n + 1] = (uint32_t)syscall(SYS_gettid);
     }
 }

@@ -58,7 +58,7 @@ static void prof_handler(int sig, siginfo_t *si, void *uc)
     unsigned int n = __atomic_fetch_add(&prof_n, 1, __ATOMIC_RELAXED);
 
     if (n < PROF_MAX) {
-        prof_buf[n * 2] = (uint32_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_EIP];
+        prof_buf[n * 2] = (uint32_t)((ucontext_t *)uc)->uc_mcontext.gregs[PC_REG_IP];
         prof_buf[n * 2 + 1] = (uint32_t)syscall(SYS_gettid);
     }
 }

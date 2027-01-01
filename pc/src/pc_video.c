@@ -63,6 +63,7 @@ int gsgl_context(void);
 void gsgl_release(void);
 void gsgl_set_windowed(int on);
 int gsgl_present_init(SDL_Window *win, int snapshots);
+void gsgl_present_stop(void);
 void gsgl_present_snapshot(const uint32_t *rgba, int w, int h);
 void gsgl_present_draw(double aspect);
 int pc_timing_log_on(void);
@@ -265,6 +266,11 @@ static void control_poll(void)
             extern volatile int pc_test_fight_request;
 
             pc_test_fight_request = 2;
+        } else if (strcmp(line, "autosave") == 0) {
+            extern volatile int pc_test_fight_request;  /* src/main/game.c GameDrawSync */
+
+            pc_test_fight_request = 3;
+            pc_log("control: autosave");
         } else if (strcmp(line, "fight") == 0) {
             extern volatile int pc_test_fight_request;  /* src/main/game.c GameDrawSync */
 
@@ -366,6 +372,7 @@ static void close_window_safely(void)
             ;
         SDL_Delay(10);
     }
+    gsgl_present_stop();
 }
 
 #ifndef _WIN32

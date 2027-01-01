@@ -156,7 +156,7 @@ static void trampoline(void)
 
 typedef struct {
     unsigned int attributes, option;
-    int (*entry)(void *);
+    uint32_t entry;         /* int (*)(void *), an IOP (32-bit) pointer */
     int stackSize, priority;
     unsigned int reserved;
 } IopThreadParam;
@@ -169,9 +169,13 @@ int iop_CreateThread(IopThreadParam *p)
         if (it[i].state == IT_FREE) {
             memset(&it[i], 0, sizeof(it[i]));
             it[i].state = IT_DORMANT;
-            it[i].entry = p->entry;
+            it[i].entry = (int (*)(void *))PC_GPTR(p->entry);
             it[i].priority = p->priority;
+#ifdef __x86_64__
+            it[i].stack = pc_low_alloc(IOP_STACK);
+#else
             it[i].stack = malloc(IOP_STACK);
+#endif
             return i;
         }
     pc_log("iop: out of threads");
@@ -298,6 +302,33 @@ void iop_CpuEnableIntr(void) {}
 int iop_EnableIntr(int n) { (void)n; return 0; }
 int iop_DisableIntr(int n, int *prev) { (void)n; if (prev) *prev = 1; return 0; }
 
+#ifdef __x86_64__
+/* IOP memory must be addressable by the IOP's x32 code: low pages, the size
+ * kept in a 64-byte header for the free. */
+void *iop_AllocSysMemory(int mode, unsigned int size, void *address)
+{
+    size_t total = (size_t)size + 64;
+    char *p;
+
+    (void)mode; (void)address;
+    p = pc_low_alloc(total);
+    if (!p)
+        return NULL;
+    memcpy(p, &total, sizeof(total));
+    return p + 64;
+}
+
+int iop_FreeSysMemory(void *p)
+{
+    size_t total;
+
+    if (!p)
+        return 0;
+    memcpy(&total, (char *)p - 64, sizeof(total));
+    pc_low_free((char *)p - 64, total);
+    return 0;
+}
+#else
 void *iop_AllocSysMemory(int mode, unsigned int size, void *address)
 {
     void *p = NULL;
@@ -310,6 +341,7 @@ void *iop_AllocSysMemory(int mode, unsigned int size, void *address)
 }
 
 int iop_FreeSysMemory(void *p) { free(p); return 0; }
+#endif
 int iop_QueryMaxFreeMemSize(void) { return 0x100000; }
 int iop_RegisterLibraryEntries(void *library) { (void)library; return 0; }
 
@@ -457,7 +489,7 @@ static void timer_fire(void)
 
 /* ---- SIF RPC, IOP side ---- */
 
-typedef struct { unsigned int opaque[9]; void *server; } IopRpcClient;
+typedef struct { unsigned int opaque[9]; uint32_t server; } IopRpcClient;   /* server: an IOP pointer */
 
 int iop_sceSifCheckInit(void) { return 1; }
 void iop_sceSifInit(void) {}
@@ -542,7 +574,7 @@ int iop_sceSifBindRpc(IopRpcClient *client, unsigned int id, int mode)
 {
     (void)mode;
     client->opaque[0] = id;
-    client->server = client;    /* the EE server registered before it sent INIT */
+    client->server = PC_GADDR(client);  /* the EE server registered before it sent INIT */
     return 0;
 }
 
@@ -684,7 +716,7 @@ void pc_iop_boot(void)
     if (iop_booted)
         return;
     iop_booted = 1;
-    if (pthread_create(&th, NULL, iop_main, NULL) != 0) {
+    if (pc_pthread_create_game(&th, iop_main, NULL) != 0) {     /* runs the IOP's code */
         pc_log("iop: cannot start the IOP thread");
         return;
     }

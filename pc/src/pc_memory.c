@@ -53,3 +53,97 @@ __attribute__((constructor(101))) static void pc_memory_init(void)
         }
     }
 }
+
+/* ---- memory and stacks the game code can address (pc_platform.h) ---- */
+
+#ifdef __x86_64__
+#include <ucontext.h>
+#define PC_MAP_LOW MAP_32BIT
+#else
+#define PC_MAP_LOW 0
+#endif
+
+void *pc_low_alloc(size_t size)
+{
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | PC_MAP_LOW, -1, 0);
+
+    if (p == MAP_FAILED) {
+        fprintf(stderr, "[pc] cannot map %zu bytes of low memory (%s)\n", size, strerror(errno));
+        return NULL;
+    }
+    return p;
+}
+
+void pc_low_free(void *p, size_t size)
+{
+    if (p)
+        munmap(p, size);
+}
+
+#define PC_GAME_PTHREAD_STACK (8u << 20)
+
+int pc_pthread_create_game(pthread_t *t, void *(*fn)(void *), void *arg)
+{
+#ifdef __x86_64__
+    pthread_attr_t attr;
+    void *stack = pc_low_alloc(PC_GAME_PTHREAD_STACK);
+    int r;
+
+    if (!stack)
+        return -1;
+    pthread_attr_init(&attr);
+    pthread_attr_setstack(&attr, stack, PC_GAME_PTHREAD_STACK);
+    r = pthread_create(t, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    if (r != 0)
+        pc_low_free(stack, PC_GAME_PTHREAD_STACK);
+    return r;
+#else
+    return pthread_create(t, NULL, fn, arg);
+#endif
+}
+
+#ifdef __x86_64__
+/* The game's main() is x32 code: it runs on a stack below 4 GB, with an argv
+ * of 32-bit pointers to low copies of the arguments (linked with
+ * -Wl,--wrap=main, so the C runtime calls __wrap_main). */
+int __real_main(int argc, uint32_t *argv);    /* the game's main (x32: 32-bit argv) */
+
+static ucontext_t main_host_ctx, main_game_ctx;
+static int main_argc, main_ret;
+static uint32_t *main_argv32;
+
+static void main_on_low_stack(void)
+{
+    main_ret = __real_main(main_argc, main_argv32);
+}
+
+int __wrap_main(int argc, char **argv)
+{
+    const size_t stack = 16u << 20;
+    size_t strings = 0;
+    char *s;
+    int i;
+
+    for (i = 0; i < argc; i++)
+        strings += strlen(argv[i]) + 1;
+    main_argv32 = pc_low_alloc((argc + 1) * sizeof(uint32_t) + strings);
+    if (!main_argv32)
+        return 1;
+    s = (char *)(main_argv32 + argc + 1);
+    for (i = 0; i < argc; i++) {
+        main_argv32[i] = PC_GADDR(s);
+        s = stpcpy(s, argv[i]) + 1;
+    }
+    main_argc = argc;
+    getcontext(&main_game_ctx);
+    main_game_ctx.uc_stack.ss_sp = pc_low_alloc(stack);
+    main_game_ctx.uc_stack.ss_size = stack;
+    main_game_ctx.uc_link = &main_host_ctx;
+    if (!main_game_ctx.uc_stack.ss_sp)
+        return 1;
+    makecontext(&main_game_ctx, main_on_low_stack, 0);
+    swapcontext(&main_host_ctx, &main_game_ctx);
+    return main_ret;
+}
+#endif

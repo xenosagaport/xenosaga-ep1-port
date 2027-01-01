@@ -210,7 +210,7 @@ __attribute__((constructor(102))) static void pc_device_init(void)
 {
     pthread_t t;
 
-    if (pthread_create(&t, NULL, device_thread, NULL) != 0)
+    if (pc_pthread_create_game(&t, device_thread, NULL) != 0)   /* runs the game's vsync callback */
         pc_log("cannot start the device (vsync/DMAC) thread");
     else
         pthread_detach(t);

@@ -195,7 +195,8 @@ def main():
         stub.write_text(STUBS)
         subprocess.run(['gcc', '-shared', '-fPIC', '-O2', '-D_GNU_SOURCE',
                         '-D_FILE_OFFSET_BITS=64', '-pthread', '-I', str(PC / 'include'),
-                        str(stub), str(PC / 'src/pc_cdvd.c'), '-o', str(shared)], check=True)
+                        str(stub), str(PC / 'src/pc_cdvd.c'), str(PC / 'src/pc_disc.c'),
+                        str(PC / 'third_party/libchdr/unity.c'), '-o', str(shared)], check=True)
         fd = os.open(iso_path, os.O_RDONLY)
         try:
             unpatched = tmp / 'unpatched.so'

@@ -1461,6 +1461,12 @@ void GameDrawSync(void)
 
             pc_test_fight_request = 0;
             pc_log("gameover test: choice %d", GameOverChoice());
+        } else if (pc_test_fight_request == 3) {
+            /* "autosave": write an autosave now, as at a doorway */
+            extern void FileAutoSave(void);
+
+            pc_test_fight_request = 0;
+            FileAutoSave();
         }
     }
     if (pc_jump_event) {

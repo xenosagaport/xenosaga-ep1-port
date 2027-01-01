@@ -2,7 +2,8 @@
  * PC port: CD/DVD drive (libcdvd).
  *
  * sceCdRead reads 2048-byte sectors from the disc image named by XENO_ISO
- * when it is set (a raw ISO of the user's own disc); everything else is a
+ * when it is set (an image of the user's own disc: .iso, or .chd through
+ * pc_disc.c); everything else is a
  * stand-in for a ready, idle drive; reads complete before the call returns.
  * The disc image defaults to game/disc.iso when XENO_ISO is not set.
  */
@@ -13,6 +14,7 @@
 #include <unistd.h>
 
 #include "pc_platform.h"
+#include "pc_disc.h"
 
 #define SECTOR 2048u
 
@@ -24,14 +26,14 @@ static struct Extent {
     char *path;
 } *extents;
 static size_t extent_count, extent_cap;
-static int pc_iso_fd = -1;
+static PcDisc *pc_iso;
 static pthread_once_t iso_once = PTHREAD_ONCE_INIT;
 static void iso_init(void);
 
 static int iso_fd(void)
 {
     pthread_once(&iso_once, iso_init);
-    return pc_iso_fd;
+    return pc_iso ? 0 : -1;
 }
 
 /* First extent whose end is after lba. */
@@ -60,13 +62,13 @@ const char *pc_cdvd_loose_path(unsigned int lba)
     return i < extent_count && extents[i].lba == lba ? extents[i].path : NULL;
 }
 
-static ssize_t disc_read(int fd, unsigned int lba, void *buffer, int count)
+static ssize_t disc_read(unsigned int lba, void *buffer, int count)
 {
     unsigned char *buf = buffer;
     size_t i, total = 0;
 
     if (!extent_count)
-        return pread(fd, buf, (size_t)count * SECTOR, (off_t)lba * SECTOR);
+        return pc_disc_pread(pc_iso, buf, (size_t)count * SECTOR, (unsigned long long)lba * SECTOR);
     i = extent_at(lba);
     while (count > 0) {
         const struct Extent *e = i < extent_count ? &extents[i] : NULL;
@@ -100,7 +102,7 @@ static ssize_t disc_read(int fd, unsigned int lba, void *buffer, int count)
             if (e && n > e->lba - lba)
                 n = e->lba - lba;
             bytes = (size_t)n * SECTOR;
-            got = pread(fd, buf, bytes, (off_t)lba * SECTOR);
+            got = pc_disc_pread(pc_iso, buf, bytes, (unsigned long long)lba * SECTOR);
             if (got < 0)
                 return -1;
             if (got != (ssize_t)bytes)
@@ -142,7 +144,7 @@ int sceCdRead(int lbn, int sectors, void *destination, void *read_mode)
 
         pc_dma_quiesce();       /* in-flight DMA may still read this memory */
     }
-    if (disc_read(fd, lbn, destination, sectors) < 0)
+    if (disc_read(lbn, destination, sectors) < 0)
         pc_log("sceCdRead(%d, %d) failed", lbn, sectors);
     return 1;
 }
@@ -160,13 +162,13 @@ static int iso_read(unsigned int lbn, void *buf, int sectors)
 
     if (fd < 0)
         return 0;
-    return disc_read(fd, lbn, buf, sectors) == (ssize_t)sectors * (ssize_t)SECTOR;
+    return disc_read(lbn, buf, sectors) == (ssize_t)sectors * (ssize_t)SECTOR;
 }
 
 /* During initialization, read the raw image without entering pthread_once. */
 static int iso_raw(unsigned int lbn, void *buf, size_t bytes)
 {
-    return pread(pc_iso_fd, buf, bytes, (off_t)lbn * SECTOR) == (ssize_t)bytes;
+    return pc_disc_pread(pc_iso, buf, bytes, (unsigned long long)lbn * SECTOR) == (long long)bytes;
 }
 
 static int raw_layer_base(int layer, unsigned int *base)
@@ -373,19 +375,21 @@ static void iso_init(void)
 {
     const char *p = pc_iso_path(), *log = getenv("XENO_PC_LANG_LOG");
     struct LangDisc lang = { getenv("XENO_PC_LANG_DIR"), 0, 0, 0, log && !strcmp(log, "1") };
-    struct stat st;
+    unsigned long long bytes;
     unsigned int base;
     size_t i;
 
-    pc_iso_fd = p ? open(p, O_RDONLY | O_CLOEXEC) : -1;
-    if (p && pc_iso_fd < 0)
+    pc_iso = p ? pc_disc_open(p) : NULL;
+    if (p && !pc_iso)
         pc_log("cannot open XENO_ISO=%s", p);
+    else if (pc_iso && pc_disc_is_chd(pc_iso))
+        pc_log("disc image %s (CHD)", p);
     if (!lang.dir || !*lang.dir)
         return;
-    if (pc_iso_fd < 0 || fstat(pc_iso_fd, &st) || st.st_size <= 0 ||
-        (uint64_t)st.st_size > (uint64_t)UINT_MAX * SECTOR)
+    bytes = pc_disc_size(pc_iso);
+    if (!pc_iso || bytes == 0 || bytes > (unsigned long long)UINT_MAX * SECTOR)
         goto fail;
-    lang.end = lang.image_end = ((uint64_t)st.st_size + SECTOR - 1) / SECTOR;
+    lang.end = lang.image_end = (bytes + SECTOR - 1) / SECTOR;
     if (!raw_layer_base(0, &base) || !patch_layer(&lang, base) ||
         (raw_layer_base(1, &base) && !patch_layer(&lang, base)))
         goto fail;

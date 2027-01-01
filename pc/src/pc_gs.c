@@ -117,6 +117,33 @@ enum {
 
 INL int ifloor(float f) { int i = (int)f; return i - (f < (float)i); }
 INL int iceil(float f) { int i = (int)f; return i + (f > (float)i); }
+/* floorf / ceilf, the same results bit for bit: on 32-bit x86 without
+ * SSE4.1 those are calls into libm's x87 code, which took about a third of
+ * the GS thread's time in Episode II (several per primitive). |x| >= 2^23,
+ * infinities and NaN are their own floor; a zero keeps x's sign, as
+ * floorf(-0) and ceilf(-0.5) give -0. */
+INL float gs_floorf(float x)
+{
+    float i;
+
+    if (!(x > -8388608.0f && x < 8388608.0f))
+        return x;
+    i = (float)(int)x;
+    if (i > x)
+        i -= 1.0f;
+    return i == 0.0f ? __builtin_copysignf(0.0f, x) : i;
+}
+INL float gs_ceilf(float x)
+{
+    float i;
+
+    if (!(x > -8388608.0f && x < 8388608.0f))
+        return x;
+    i = (float)(int)x;
+    if (i < x)
+        i += 1.0f;
+    return i == 0.0f ? __builtin_copysignf(0.0f, x) : i;
+}
 
 
 INL uint32_t addr32(uint32_t bp, uint32_t bw, int x, int y, const uint8_t (*bt)[8])
@@ -1264,7 +1291,7 @@ static int ws_squeeze_prim(GsCmd *cmd, int n)
         float gx0 = cmd->v[0].x, gx1 = gx0;
 
         for (k = 0; k < n; k++) {
-            float fx = cmd->v[k].x - floorf(cmd->v[k].x), fy = cmd->v[k].y - floorf(cmd->v[k].y);
+            float fx = cmd->v[k].x - gs_floorf(cmd->v[k].x), fy = cmd->v[k].y - gs_floorf(cmd->v[k].y);
 
             if (cmd->v[k].z != cmd->v[0].z)
                 flat = 0;
@@ -1277,7 +1304,7 @@ static int ws_squeeze_prim(GsCmd *cmd, int n)
         }
         if (grid && gx1 - gx0 >= 64.0f)     /* y .4375 only for glyph-sized sprites */
             for (k = 0; k < n; k++)
-                if (cmd->v[k].y - floorf(cmd->v[k].y) != 0.5f)
+                if (cmd->v[k].y - gs_floorf(cmd->v[k].y) != 0.5f)
                     grid = 0;
         for (k = 0; k < n; k++)
             if (cmd->v[k].z < (flat ? 15728640.0 : 16776960.0))    /* 0xF00000 : 0xFFFF00 */
@@ -1374,8 +1401,8 @@ static int ws_squeeze_prim(GsCmd *cmd, int n)
      * and battle-results panels slide out to there) would otherwise land in
      * the side areas, which show the widened 3D. */
     if (!keep_scissor) {
-        int s0 = (int)ceilf(cx + ((float)st->scx0 - cx) * WS_SQUEEZE);
-        int s1 = (int)floorf(cx + ((float)st->scx1 + 1 - cx) * WS_SQUEEZE) - 1;
+        int s0 = (int)gs_ceilf(cx + ((float)st->scx0 - cx) * WS_SQUEEZE);
+        int s1 = (int)gs_floorf(cx + ((float)st->scx1 + 1 - cx) * WS_SQUEEZE) - 1;
 
         if (ws_shift) {
             for (k = 0; k < n; k++)

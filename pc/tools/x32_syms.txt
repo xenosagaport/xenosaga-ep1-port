@@ -1,0 +1,12 @@
+# 64-bit build: C library functions the x32 game objects call through pc_core.c shims
+# (objcopy --redefine-syms on each unit, pc/configure.py --x86-64).
+memcpy pcx32_memcpy
+memset pcx32_memset
+memcmp pcx32_memcmp
+bcopy pcx32_bcopy
+strncpy pcx32_strncpy
+strncmp pcx32_strncmp
+vprintf pcx32_vprintf
+vsprintf pcx32_vsprintf
+pcgame_vfprintf pcx32_vfprintf
+getenv pcx32_getenv

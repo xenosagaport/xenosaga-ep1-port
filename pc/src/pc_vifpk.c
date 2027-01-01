@@ -21,6 +21,42 @@ typedef struct {
     uint32_t *giftag;
 } PcVifPk;
 
+#ifdef __x86_64__
+/* 64-bit build: the game (x32 code) holds the packet with 32-bit pointers.
+ * The library code below runs on a host-pointer copy (vk_*), and the
+ * sceVif1Pk* entry points at the end of the file convert the game's packet
+ * to it and back. */
+typedef struct {
+    uint32_t cur, base, dmatag, vifcode, numlen, giftag;
+} PcVifPkGuest;
+#define sceVif1PkInit vk_Init
+#define sceVif1PkReset vk_Reset
+#define sceVif1PkTerminate vk_Terminate
+#define sceVif1PkSize vk_Size
+#define sceVif1PkCnt vk_Cnt
+#define sceVif1PkEnd vk_End
+#define sceVif1PkRef vk_Ref
+#define sceVif1PkOpenUpkCode vk_OpenUpkCode
+#define sceVif1PkCloseUpkCode vk_CloseUpkCode
+#define sceVif1PkAlign vk_Align
+#define sceVif1PkOpenDirectCode vk_OpenDirectCode
+#define sceVif1PkCloseDirectCode vk_CloseDirectCode
+#define sceVif1PkOpenDirectHLCode vk_OpenDirectHLCode
+#define sceVif1PkCloseDirectHLCode vk_CloseDirectHLCode
+#define sceVif1PkOpenGifTag vk_OpenGifTag
+#define sceVif1PkCloseGifTag vk_CloseGifTag
+#define sceVif1PkReserve vk_Reserve
+#define sceVif1PkAddCode vk_AddCode
+#define sceVif1PkAddDataN vk_AddDataN
+#define sceVif1PkAddUpkData128 vk_AddUpkData128
+#define sceVif1PkAddGsPacked vk_AddGsPacked
+#define sceVif1PkAddGsData vk_AddGsData
+#define sceVif1PkAddGsAD vk_AddGsAD
+#define sceVif1PkAddUpkData128N vk_AddUpkData128N
+#define sceVif1PkAddDirectDataN vk_AddDirectDataN
+#define sceVif1PkRefLoadImage vk_RefLoadImage
+#endif
+
 void sceVif1PkInit(PcVifPk *p, uint32_t *base) { p->cur = base; p->dmatag = NULL; p->base = base; }
 void sceVif1PkReset(PcVifPk *p) { p->dmatag = NULL; p->cur = p->base; }
 
@@ -237,6 +273,85 @@ void sceVif1PkRefLoadImage(PcVifPk *p, uint16_t bp, uint8_t psm, uint16_t bw, co
         src += n * 16;
     }
 }
+
+#ifdef __x86_64__
+#define G2P(a) ((uint32_t *)(uintptr_t)(a))
+#define P2G(p) ((uint32_t)(uintptr_t)(p))
+static void pk_in(PcVifPk *v, const PcVifPkGuest *g)
+{
+    v->cur = G2P(g->cur);
+    v->base = G2P(g->base);
+    v->dmatag = G2P(g->dmatag);
+    v->vifcode = G2P(g->vifcode);
+    v->numlen = g->numlen;
+    v->giftag = G2P(g->giftag);
+}
+static void pk_out(PcVifPkGuest *g, const PcVifPk *v)
+{
+    g->cur = P2G(v->cur);
+    g->base = P2G(v->base);
+    g->dmatag = P2G(v->dmatag);
+    g->vifcode = P2G(v->vifcode);
+    g->numlen = v->numlen;
+    g->giftag = P2G(v->giftag);
+}
+#undef sceVif1PkInit
+#undef sceVif1PkReset
+#undef sceVif1PkTerminate
+#undef sceVif1PkSize
+#undef sceVif1PkCnt
+#undef sceVif1PkEnd
+#undef sceVif1PkRef
+#undef sceVif1PkOpenUpkCode
+#undef sceVif1PkCloseUpkCode
+#undef sceVif1PkAlign
+#undef sceVif1PkOpenDirectCode
+#undef sceVif1PkCloseDirectCode
+#undef sceVif1PkOpenDirectHLCode
+#undef sceVif1PkCloseDirectHLCode
+#undef sceVif1PkOpenGifTag
+#undef sceVif1PkCloseGifTag
+#undef sceVif1PkReserve
+#undef sceVif1PkAddCode
+#undef sceVif1PkAddDataN
+#undef sceVif1PkAddUpkData128
+#undef sceVif1PkAddGsPacked
+#undef sceVif1PkAddGsData
+#undef sceVif1PkAddGsAD
+#undef sceVif1PkAddUpkData128N
+#undef sceVif1PkAddDirectDataN
+#undef sceVif1PkRefLoadImage
+#define PK_VOID(name, params, ...) \
+    void sceVif1Pk##name(PcVifPkGuest *g PK_UNPAREN params) { PcVifPk v; pk_in(&v, g); vk_##name(&v, ##__VA_ARGS__); pk_out(g, &v); }
+#define PK_UNPAREN(...) __VA_ARGS__
+PK_VOID(Init, (, uint32_t *base), base)
+PK_VOID(Reset, ())
+PK_VOID(Cnt, (, uint32_t opt), opt)
+PK_VOID(End, (, uint32_t opt), opt)
+PK_VOID(Ref, (, const void *addr, uint32_t count, uint32_t vif0, uint32_t vif1, uint32_t opt), addr, count, vif0, vif1, opt)
+PK_VOID(OpenUpkCode, (, uint32_t addr, uint32_t type, uint32_t cl, uint32_t wl), addr, type, cl, wl)
+PK_VOID(CloseUpkCode, ())
+PK_VOID(Align, (, int bit, int pos), bit, pos)
+PK_VOID(OpenDirectCode, (, int mode), mode)
+PK_VOID(CloseDirectCode, ())
+PK_VOID(OpenDirectHLCode, (, int mode), mode)
+PK_VOID(CloseDirectHLCode, ())
+PK_VOID(OpenGifTag, (, pc_quad tag), tag)
+PK_VOID(CloseGifTag, ())
+PK_VOID(AddCode, (, uint32_t code), code)
+PK_VOID(AddDataN, (, const uint32_t *data, int count), data, count)
+PK_VOID(AddUpkData128, (, pc_quad value), value)
+PK_VOID(AddGsPacked, (, pc_quad value), value)
+PK_VOID(AddGsData, (, uint64_t value), value)
+PK_VOID(AddGsAD, (, uint32_t reg, uint64_t value), reg, value)
+PK_VOID(AddUpkData128N, (, const void *data, int count), data, count)
+PK_VOID(AddDirectDataN, (, const void *data, int count), data, count)
+PK_VOID(RefLoadImage, (, uint16_t bp, uint8_t psm, uint16_t bw, const void *image, uint32_t qwc, uint32_t x, uint32_t y,
+                       uint32_t w, uint32_t h), bp, psm, bw, image, qwc, x, y, w, h)
+uint32_t *sceVif1PkTerminate(PcVifPkGuest *g) { PcVifPk v; uint32_t *r; pk_in(&v, g); r = vk_Terminate(&v); pk_out(g, &v); return r; }
+uint32_t *sceVif1PkReserve(PcVifPkGuest *g, int words) { PcVifPk v; uint32_t *r; pk_in(&v, g); r = vk_Reserve(&v, words); pk_out(g, &v); return r; }
+uint32_t sceVif1PkSize(PcVifPkGuest *g) { PcVifPk v; pk_in(&v, g); return vk_Size(&v); }
+#endif
 
 /* sceGsLoadImage: giftag0, BITBLTBUF, TRXPOS, TRXREG, TRXDIR (A+D), giftag1 (IMAGE). */
 int sceGsSetDefLoadImage(uint64_t *li, short bp, short bw, short psm, short x, short y, short w, short h)

@@ -36,6 +36,8 @@ int gs_gl, gs_sw_off;
     X(PFNGLBUFFERSUBDATAPROC, glBufferSubData) \
     X(PFNGLGETBUFFERSUBDATAPROC, glGetBufferSubData) \
     X(PFNGLBINDBUFFERBASEPROC, glBindBufferBase) \
+    X(PFNGLBINDBUFFERRANGEPROC, glBindBufferRange) \
+    X(PFNGLGETINTEGERVPROC, glGetIntegerv) \
     X(PFNGLCOPYBUFFERSUBDATAPROC, glCopyBufferSubData) \
     X(PFNGLCREATESHADERPROC, glCreateShader) \
     X(PFNGLSHADERSOURCEPROC, glShaderSource) \
@@ -84,6 +86,7 @@ int gs_gl, gs_sw_off;
     X(PFNGLFLUSHPROC, glFlush) \
     X(PFNGLUNIFORM1IVPROC, glUniform1iv) \
     X(PFNGLUNIFORM1IPROC, glUniform1i) \
+    X(PFNGLPROGRAMUNIFORM2UIPROC, glProgramUniform2ui) \
     X(PFNGLPOINTSIZEPROC, glPointSize) \
     X(PFNGLCOPYIMAGESUBDATAPROC, glCopyImageSubData) \
     X(PFNGLWAITSYNCPROC, glWaitSync) \
@@ -119,11 +122,24 @@ static GLuint gl_cqbuf;         /* binding 5: queued CLUT loads */
 #define GL_CQ_MAX 2048
 static uint32_t gl_cq[GL_CQ_MAX * 44], gl_cq_bs[32];
 static unsigned int gl_cq_n, gl_cq_base;
-enum { P_UPLOAD, P_GATHER, P_SCATTER, P_SQUEEZE, P_CLUT, P_DECODE, P_RESOLVE, P_COUNT };
+enum { P_UPLOAD, P_GATHER, P_SCATTER, P_SQUEEZE, P_CLUT, P_DECODE, P_RESOLVE, P_UPQ, P_COUNT };
 static GLuint gl_prog[P_COUNT];
 static GLint gl_uloc[P_COUNT];
 
 #define GL_SRC_BYTES (16u << 20)
+/* Queued uploads (gl_up_queue): transfers that follow each other with
+ * nothing reading local memory between them are written by one dispatch
+ * (gl_up_flush), not one dispatch and barrier each (a field frame has ~110,
+ * most of them 512x32 strips). Their bytes wait in gl_upq_buf; per upload 12
+ * words in uq[] (binding 7): bp bw psm sx sy w h nb npix (word offset of its
+ * bytes) (first invocation) 0. XENO_PC_GL_NOUPQ=1: one dispatch each. */
+#define GL_UPQ_MAX 256
+static GLuint gl_uqbuf;
+static uint8_t *gl_upq_buf;
+static uint32_t gl_upq[GL_UPQ_MAX * 12], gl_upq_n, gl_upq_bytes, gl_upq_pix;
+static uint32_t pg_upq[NPAGES], gl_upq_stamp = 1;  /* pages a queued upload writes: == gl_upq_stamp */
+static uint32_t bk_upq[NPAGES * 32];                /* ... and its 256-byte blocks */
+static int gl_upq_on;
 #define GL_TMP_WORDS (2048u * 2048u / 4u)
 #define GL_CLUT_ROWS 8192u
 static uint8_t *gl_trx_buf;     /* bytes of the transfer in progress */
@@ -249,6 +265,38 @@ static const char *glsl_upload =
     "  write_raw(bp, bw, psm, int((u[3] + x) & 2047u), int((u[4] + y) & 2047u), v);\n"
     "}\n";
 
+/* the queued uploads (gl_up_flush): u[0] count, u[1] invocations */
+static const char *glsl_upq =
+    "layout(std430, binding = 7) readonly buffer Uq { uint uq[]; };\n"
+    "void main() {\n"
+    "  uint i = gid(), lo = 0u, hi = u[0] - 1u;\n"
+    "  if (i >= u[1]) return;\n"
+    "  while (lo < hi) { uint m = (lo + hi + 1u) >> 1; if (uq[m * 12u + 10u] <= i) lo = m; else hi = m - 1u; }\n"
+    "  uint b = lo * 12u, bp = uq[b], bw = uq[b + 1u], psm = uq[b + 2u], w = uq[b + 5u], h = uq[b + 6u], nb = uq[b + 7u];\n"
+    "  uint o = uq[b + 9u] * 4u, v;\n"
+    "  i -= uq[b + 10u];\n"
+    "  uint x = w == 0u ? 0u : i % w, y = w == 0u ? i : i / w;\n"
+    "  if (y >= h) return;\n"
+    "  switch (psm) {\n"
+    "  case 0x01u: case 0x31u:\n"
+    "    if (i * 3u + 3u > nb) return;\n"
+    "    v = srcbyte(o + i * 3u) | srcbyte(o + i * 3u + 1u) << 8 | srcbyte(o + i * 3u + 2u) << 16; break;\n"
+    "  case 0x02u: case 0x0Au: case 0x32u: case 0x3Au:\n"
+    "    if (i * 2u + 2u > nb) return;\n"
+    "    v = srcbyte(o + i * 2u) | srcbyte(o + i * 2u + 1u) << 8; break;\n"
+    "  case 0x13u: case 0x1Bu:\n"
+    "    if (i + 1u > nb) return;\n"
+    "    v = srcbyte(o + i); break;\n"
+    "  case 0x14u: case 0x24u: case 0x2Cu:\n"
+    "    if ((i >> 1) + 1u > nb) return;\n"
+    "    v = (srcbyte(o + (i >> 1)) >> ((i & 1u) * 4u)) & 15u; break;\n"
+    "  default:\n"
+    "    if (i * 4u + 4u > nb) return;\n"
+    "    v = src[(o >> 2) + i]; break;\n"
+    "  }\n"
+    "  write_raw(bp, bw, psm, int((uq[b + 3u] + x) & 2047u), int((uq[b + 4u] + y) & 2047u), v);\n"
+    "}\n";
+
 /* u[]: bp bw psm sx sy w h -> tmp[y * w + x] = raw pixel */
 static const char *glsl_gather =
     "void main() {\n"
@@ -350,42 +398,107 @@ static void glsl_tables(char *b, size_t n)
 
 static char glsl_tab[16384];
 
-static GLuint gl_shader(GLenum type, const char *const *srcs, int n, const char *name)
+/* Programs are compiled and linked without waiting for each one, so the
+ * driver can work on several at once (the first start, before its shader
+ * cache has them, takes many seconds); gl_progs_done waits for them all,
+ * checks them and looks up the uniforms asked for with gl_loc. */
+static struct { GLuint p, a, b; const char *name; } gl_pend[48];
+static struct { GLint *dst; GLuint p; const char *name; } gl_pend_loc[48];
+static int gl_npend, gl_npend_loc;
+
+static void gl_progs_begin(void)
+{
+    /* GL_KHR_parallel_shader_compile: as many compiler threads as the driver likes */
+    void (APIENTRY *threads)(GLuint) = NULL;
+
+    if (SDL_GL_ExtensionSupported("GL_KHR_parallel_shader_compile"))
+        threads = (void (APIENTRY *)(GLuint))SDL_GL_GetProcAddress("glMaxShaderCompilerThreadsKHR");
+    else if (SDL_GL_ExtensionSupported("GL_ARB_parallel_shader_compile"))
+        threads = (void (APIENTRY *)(GLuint))SDL_GL_GetProcAddress("glMaxShaderCompilerThreadsARB");
+    if (threads)
+        threads(0xFFFFFFFFu);
+}
+
+static GLuint gl_shader(GLenum type, const char *const *srcs, int n)
 {
     GLuint s = GL(glCreateShader)(type);
-    GLint ok;
-    char log[4096];
 
     GL(glShaderSource)(s, n, srcs, NULL);
     GL(glCompileShader)(s);
-    GL(glGetShaderiv)(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        GL(glGetShaderInfoLog)(s, sizeof(log), NULL, log);
-        pc_log("gsgl: shader %s: %s", name, log);
-        exit(1);
-    }
     return s;
 }
 
-static GLuint gl_link(GLuint a, GLuint b, const char *name)
+static GLuint gl_link_start(GLuint a, GLuint b)
 {
     GLuint p = GL(glCreateProgram)();
-    GLint ok;
-    char log[4096];
 
     GL(glAttachShader)(p, a);
     if (b)
         GL(glAttachShader)(p, b);
     GL(glLinkProgram)(p);
+    return p;
+}
+
+static void gl_link_check(GLuint p, GLuint a, GLuint b, const char *name)
+{
+    GLuint s[2] = { a, b };
+    GLint ok, sok;
+    char log[4096];
+    int i;
+
     GL(glGetProgramiv)(p, GL_LINK_STATUS, &ok);
+    for (i = 0; i < 2; i++) {
+        if (!s[i])
+            continue;
+        if (!ok) {
+            GL(glGetShaderiv)(s[i], GL_COMPILE_STATUS, &sok);
+            if (!sok) {
+                GL(glGetShaderInfoLog)(s[i], sizeof(log), NULL, log);
+                pc_log("gsgl: shader %s (%s): %s", name, i ? "fragment" : b ? "vertex" : "compute", log);
+            }
+        } else {
+            GL(glDeleteShader)(s[i]);
+        }
+    }
     if (!ok) {
         GL(glGetProgramInfoLog)(p, sizeof(log), NULL, log);
         pc_log("gsgl: link %s: %s", name, log);
         exit(1);
     }
-    GL(glDeleteShader)(a);
-    if (b)
-        GL(glDeleteShader)(b);
+}
+
+static void gl_progs_done(void)
+{
+    int i;
+
+    for (i = 0; i < gl_npend; i++)
+        gl_link_check(gl_pend[i].p, gl_pend[i].a, gl_pend[i].b, gl_pend[i].name);
+    gl_npend = 0;
+    for (i = 0; i < gl_npend_loc; i++)
+        *gl_pend_loc[i].dst = GL(glGetUniformLocation)(gl_pend_loc[i].p, gl_pend_loc[i].name);
+    gl_npend_loc = 0;
+}
+
+/* *dst = the location of p's uniform, once gl_progs_done has run */
+static void gl_loc(GLint *dst, GLuint p, const char *name)
+{
+    if (gl_npend_loc == (int)(sizeof(gl_pend_loc) / sizeof(gl_pend_loc[0])))
+        gl_progs_done();
+    gl_pend_loc[gl_npend_loc].dst = dst;
+    gl_pend_loc[gl_npend_loc].p = p;
+    gl_pend_loc[gl_npend_loc++].name = name;
+}
+
+static GLuint gl_link(GLuint a, GLuint b, const char *name)
+{
+    GLuint p = gl_link_start(a, b);
+
+    if (gl_npend == (int)(sizeof(gl_pend) / sizeof(gl_pend[0])))
+        gl_progs_done();
+    gl_pend[gl_npend].p = p;
+    gl_pend[gl_npend].a = a;
+    gl_pend[gl_npend].b = b;
+    gl_pend[gl_npend++].name = name;
     return p;
 }
 
@@ -397,7 +510,7 @@ static GLuint gl_compute(const char *body, const char *name)
     snprintf(sdef, sizeof(sdef), "#define GSCALE %d\n", gl_scale);
     if (!glsl_tab[0])
         glsl_tables(glsl_tab, sizeof(glsl_tab));
-    return gl_link(gl_shader(GL_COMPUTE_SHADER, srcs, 7, name), 0, name);
+    return gl_link(gl_shader(GL_COMPUTE_SHADER, srcs, 7), 0, name);
 }
 
 static void APIENTRY gl_debug_cb(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei len,
@@ -488,7 +601,7 @@ static int gsgl_context_try(void)
     p_glDebugMessageCallback = (PFNGLDEBUGMESSAGECALLBACKPROC)SDL_GL_GetProcAddress("glDebugMessageCallback");
     pc_log("gsgl: %s / %s", GL(glGetString)(GL_RENDERER), GL(glGetString)(GL_VERSION));
     if (strstr((const char *)GL(glGetString)(GL_RENDERER), "llvmpipe") || strstr((const char *)GL(glGetString)(GL_RENDERER), "softpipe"))
-        pc_log("gsgl: warning: this is a software OpenGL rasterizer, not the GPU (32-bit GL driver missing for this display?)");
+        pc_log("gsgl: warning: this is a software OpenGL rasterizer, not the GPU (no graphics driver for this display?)");
     {
         const char *vendor = (const char *)GL(glGetString)(GL_VENDOR), *e = getenv("XENO_PC_GL_HDSPLIT");
 
@@ -549,9 +662,11 @@ static int gl_pick_scale(void)
 /* On the thread that runs the GS front end: programs, buffers, initial memory. */
 int gsgl_setup(void)
 {
-    static const char *const names[P_COUNT] = { "upload", "gather", "scatter", "squeeze", "clut", "decode", "resolve" };
-    const char *bodies[P_COUNT] = { glsl_upload, glsl_gather, glsl_scatter, glsl_squeeze, glsl_clut, glsl_decode, glsl_resolve };
+    static const char *const names[P_COUNT] = { "upload", "gather", "scatter", "squeeze", "clut", "decode", "resolve", "upload queue" };
+    const char *bodies[P_COUNT] = { glsl_upload, glsl_gather, glsl_scatter, glsl_squeeze, glsl_clut, glsl_decode, glsl_resolve, glsl_upq };
     int k;
+    struct timespec t0, t1;
+    double secs;
 
     if (gl_ready)
         return 1;
@@ -564,9 +679,11 @@ int gsgl_setup(void)
         p_glDebugMessageCallback(gl_debug_cb, NULL);
     }
     gl_scale = gl_pick_scale();
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    gl_progs_begin();
     for (k = 0; k < P_COUNT; k++) {
         gl_prog[k] = gl_compute(bodies[k], names[k]);
-        gl_uloc[k] = GL(glGetUniformLocation)(gl_prog[k], "u");
+        gl_loc(&gl_uloc[k], gl_prog[k], "u");
     }
     gl_mem = gl_buffer(sizeof(gs_mem), gs_mem);
     gl_src = gl_buffer(GL_SRC_BYTES, NULL);
@@ -578,14 +695,23 @@ int gsgl_setup(void)
     }
     gl_out = gl_buffer(1024 * 1024 * 4, NULL);
     gl_cqbuf = gl_buffer(sizeof(gl_cq), NULL);
+    gl_uqbuf = gl_buffer(sizeof(gl_upq), NULL);
+    gl_upq_buf = malloc(GL_SRC_BYTES);
+    gl_upq_on = !getenv("XENO_PC_GL_NOUPQ");
     GL(glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, 0, gl_mem);
     GL(glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, 1, gl_src);
     GL(glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, 2, gl_tmp);
     GL(glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, 3, gl_clut);
     GL(glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, 4, gl_out);
     GL(glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, 5, gl_cqbuf);
+    GL(glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, 7, gl_uqbuf);
     gl_trx_buf = malloc(GL_SRC_BYTES + 4);
     gl_draw_init();
+    gl_progs_done();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+    if (secs >= 1.0)
+        pc_log("gsgl: the driver took %.1f s to compile the shaders (it keeps them for the next start)", secs);
     gl_ready = 1;
     return 1;
 }
@@ -625,9 +751,13 @@ int gsgl_init(SDL_Window *win)
 static void gs_prog_dirty(void);
 
 /* one invocation per item, 64 per group, groups laid out in 2D */
+static void gl_up_flush(void);
 static void gl_run(int prog, const uint32_t *u, int nu, uint32_t items)
 {
     uint32_t groups = (items + 63) / 64, gx = groups < 65535 ? groups : 65535, gy = (groups + gx - 1) / gx;
+
+    if (prog != P_UPQ)
+        gl_up_flush();      /* (everything else reads or writes local memory after them) */
 
     if (!items)
         return;
@@ -664,15 +794,27 @@ static void gl_run(int prog, const uint32_t *u, int nu, uint32_t items)
 /* and samples textures straight from local memory and the CLUT rows.    */
 /* ==================================================================== */
 
-#define SLIST(X) X(S_TW) X(S_TH) X(S_ZBITS) X(S_ZMODE) X(S_TME) X(S_FST) X(S_IIP) X(S_TFX) X(S_TCC) \
-    X(S_FGE) X(S_FOGR) X(S_FOGG) X(S_FOGB) X(S_APASS) X(S_ATST) X(S_AREF) X(S_TBP) X(S_TBW) X(S_TPSM) \
-    X(S_TWID) X(S_THEI) X(S_WMS) X(S_WMT) X(S_MINU) X(S_MAXU) X(S_MINV) X(S_MAXV) X(S_LINEAR) X(S_TA0) \
-    X(S_TA1) X(S_AEM) X(S_CSA) X(S_CLUTROW) X(S_CLUT16) X(S_BLEND) X(S_CA) X(S_DS) X(S_CSEL) X(S_FIX) \
-    X(S_FMODE) X(S_SNEG) X(S_PABE) X(S_FBA) X(S_AMSB) X(S_CT16) \
-    X(S_FETCH) X(S_BA) X(S_BB) X(S_BD) X(S_CLAMP) X(S_FBMSK) X(S_DATE) X(S_DATM) X(S_KOUT) X(S_ATEN) X(S_RSELF) \
-    X(S_HD) X(S_HDLO) X(S_HDHI) X(S_HDX0) X(S_HDY0) X(S_HDW) X(S_HDH)
+/* in groups of four (one ivec4 load each): the fields the common draw reads first */
+#define SLIST(X) X(S_TME) X(S_FST) X(S_IIP) X(S_LINEAR) \
+    X(S_TWID) X(S_THEI) X(S_WMS) X(S_WMT) \
+    X(S_MINU) X(S_MAXU) X(S_MINV) X(S_MAXV) \
+    X(S_TBP) X(S_TBW) X(S_TPSM) X(S_CLUTROW) \
+    X(S_CLUT16) X(S_CSA) X(S_TA0) X(S_TA1) \
+    X(S_AEM) X(S_TFX) X(S_TCC) X(S_ATEN) \
+    X(S_ATST) X(S_AREF) X(S_FGE) X(S_BLEND) \
+    X(S_CSEL) X(S_FIX) X(S_PABE) X(S_CA) \
+    X(S_DS) X(S_SNEG) X(S_FMODE) X(S_FBA) \
+    X(S_AMSB) X(S_CT16) X(S_KOUT) X(S_FOGR) \
+    X(S_FOGG) X(S_FOGB) X(S_HD) X(S_TW) \
+    X(S_TH) X(S_ZBITS) X(S_ZMODE) X(S_APASS) \
+    X(S_FETCH) X(S_BA) X(S_BB) X(S_BD) \
+    X(S_CLAMP) X(S_FBMSK) X(S_DATE) X(S_DATM) \
+    X(S_RSELF) X(S_HDLO) X(S_HDHI) X(S_HDX0) \
+    X(S_HDY0) X(S_HDW) X(S_HDH)
 #define SENUM(n) n,
-enum { SLIST(SENUM) S_COUNT };
+enum { SLIST(SENUM) S_NREC };
+/* a record is whole ivec4s: the draw shaders load four values at a time */
+#define S_COUNT ((S_NREC + 3) & ~3)
 #undef SENUM
 
 static const char *glsl_vs =
@@ -683,8 +825,8 @@ static const char *glsl_vs =
     "layout(location = 4) in vec3 a_stq;\n"
     "layout(location = 5) in vec2 a_uv;\n"
     "layout(location = 6) in uint a_sid;\n"
-    "layout(std430, binding = 6) readonly buffer Sst { int sst[]; };\n"
-    "#define SS(i) sst[int(a_sid) * S_COUNT + (i)]\n"
+    "layout(std430, binding = 6) readonly buffer Sst { ivec4 sst[]; };\n"
+    "#define SS(i) sst[int(a_sid) * (S_COUNT / 4) + (i) / 4][(i) % 4]\n"
     "flat out uint v_sid;\n"
     "noperspective out vec4 v_col; flat out vec4 v_colf; noperspective out float v_fog;\n"
     "noperspective out vec3 v_stq; noperspective out vec2 v_uv; noperspective out float v_zm;\n"
@@ -702,8 +844,8 @@ static const char *glsl_fs =
     "noperspective in vec4 v_col; flat in vec4 v_colf; noperspective in float v_fog;\n"
     "noperspective in vec3 v_stq; noperspective in vec2 v_uv; noperspective in float v_zm;\n"
     "flat in uint v_sid;\n"
-    "layout(std430, binding = 6) readonly buffer Sst { int sst[]; };\n"
-    "#define SS(i) sst[int(v_sid) * S_COUNT + (i)]\n"
+    "layout(std430, binding = 6) readonly buffer Sst { ivec4 sst[]; };\n"
+    "#define SS(i) sst[int(v_sid) * (S_COUNT / 4) + (i) / 4][(i) % 4]\n"
     "uniform int u_apass;\n"
     "layout(binding = 1) uniform sampler2D dtex;\n"
     "layout(binding = 2) uniform sampler2D stex;\n"
@@ -716,7 +858,7 @@ static const char *glsl_fs =
     "uint texel(int x, int y) {\n"
     "  uint tbp = uint(SS(S_TBP)), tbw = uint(SS(S_TBW)), psm = uint(SS(S_TPSM)), v, row = uint(SS(S_CLUTROW)) * 512u;\n"
     /* the frame it draws into, upscaled: the snapshot at this fragment's place in the texel's block */
-    "#if GSCALE > 1\n"
+    "#if GSCALE > 1 && !defined(LEAN)\n"
     "  if (SS(S_RSELF) != 0) {\n"
     "    v = packUnorm4x8(texelFetch(stex, ivec2(x, y) * GSCALE + ivec2(gl_FragCoord.xy) % GSCALE, 0));\n"
     "    if (psm == 0x00u) return v;\n"
@@ -757,7 +899,7 @@ static const char *glsl_fs =
     "  }\n"
     "  return o; }\n"
     /* HD replacement (pc_gs_hdtex.inc): bindless, over the texels it covers */
-    "#ifdef HDTEX\n"
+    "#if defined(HDTEX) && !defined(LEAN)\n"
     "float hd_axis(float u, int size, int wm, int minv, int maxv, int x0, int w) {\n"
     "  if (wm == 0) u = u - floor(u / float(size)) * float(size);\n"
     "  else if (wm == 1) u = clamp(u, 0.0, float(size));\n"
@@ -767,8 +909,15 @@ static const char *glsl_fs =
     /* gx/gy: dFdx/dFdy of u/v taken by the caller where every pixel of the
      * 2x2 quad runs (one primitive). Here they would sit under the per-pixel
      * soft test: undefined there, garbage on AMD (trilogy-port issue #3). */
+    "#ifdef HDWAVE\n"
+    "uniform uvec2 u_hdh;\n"
+    "#endif\n"
     "uint hd_sample(float u, float v, vec2 gx, vec2 gy, bool soft) {\n"
+    "#ifdef HDWAVE\n"           /* XENO_PC_GL_HD_WAVE: one handle per draw (the first replacement in it) */
+    "  sampler2D hs = sampler2D(u_hdh);\n"
+    "#else\n"
     "  sampler2D hs = sampler2D(uvec2(uint(SS(S_HDLO)), uint(SS(S_HDHI))));\n"
+    "#endif\n"
     "  vec2 sz = vec2(float(SS(S_HDW)), float(SS(S_HDH)));\n"
     "  vec2 c = vec2(hd_axis(u, SS(S_TWID), SS(S_WMS), SS(S_MINU), SS(S_MAXU), SS(S_HDX0), SS(S_HDW)),\n"
     "                hd_axis(v, SS(S_THEI), SS(S_WMT), SS(S_MINV), SS(S_MAXV), SS(S_HDY0), SS(S_HDH)));\n"
@@ -816,7 +965,9 @@ static const char *glsl_fs =
     /* (the fonts blend by the destination's alpha and only alpha-test
      * theirs, which would draw every texel of a soft edge at full strength:
      * the texture's alpha is applied as coverage over the destination) */
+    "#ifndef LEAN\n"
     "    if (SS(S_HD) == 2) hdcov = clamp(float(t >> 24) / 128.0, 0.0, 1.0);\n"
+    "#endif\n"
     "    int tr = int(t & 255u), tg = int((t >> 8) & 255u), tb = int((t >> 16) & 255u), ta = int(t >> 24);\n"
     "    if (SS(S_TFX) == 0) { r = (r * tr) >> 7; g = (g * tg) >> 7; b = (b * tb) >> 7; if (SS(S_TCC) != 0) a = (a * ta) >> 7; }\n"
     "    else if (SS(S_TFX) == 1) { r = tr; g = tg; b = tb; if (SS(S_TCC) != 0) a = ta; }\n"
@@ -839,6 +990,7 @@ static const char *glsl_fs =
     "    r = (f * r + (255 - f) * SS(S_FOGR)) >> 8; g = (f * g + (255 - f) * SS(S_FOGG)) >> 8; b = (f * b + (255 - f) * SS(S_FOGB)) >> 8; }\n"
     /* draws that need the destination (blend by Ad, FBMSK bits, DATE, ...):
      * draw_pixel exactly, one primitive per texture barrier, GL blending off */
+    "#ifndef LEAN\n"
     "  if (SS(S_FETCH) != 0) {\n"
     "    uint dst = packUnorm4x8(texelFetch(dtex, ivec2(gl_FragCoord.xy), 0));\n"
     "    if (SS(S_DATE) != 0 && int(dst >> 31) != SS(S_DATM)) discard;\n"
@@ -864,6 +1016,7 @@ static const char *glsl_fs =
     "#endif\n"
     "    return;\n"
     "  }\n"
+    "#endif\n"
     "  float k = 0.0;\n"
     "  if (SS(S_BLEND) != 0) {\n"
     "    int cv = SS(S_CSEL) == 0 ? a : SS(S_CSEL) == 2 ? SS(S_FIX) : 128;\n"
@@ -981,7 +1134,11 @@ typedef struct {
 static GlBatch *gl_b;
 static int gl_nb;
 static GLuint gl_vao, gl_vbo, gl_fbo, gl_fbo_reload;
-static GLuint gl_pdraw[2], gl_preload[2];       /* [1]: FRAGDEPTH / DEPTH */
+static GLuint gl_preload[2];                    /* [1]: DEPTH */
+/* [FRAGDEPTH + 2 * LEAN]: a lean program has no self-read, HD replacement
+ * or destination-fetch paths (unused, they still cost the common draw:
+ * registers) */
+static GLuint gl_pdraw[4];
 /* A replacement picture (pc_fbimg.c) uploaded into a frame buffer: drawn at
  * full resolution by the next reload of the target holding it, then
  * forgotten (GS memory has it at 1x for anything later). */
@@ -993,7 +1150,7 @@ static struct {
     uint32_t bp, bw, p0, p1;
     float rc[4], alpha;
 } gl_fbo_img;
-static GLint gl_sloc[2], gl_rloc[2];
+static GLint gl_sloc[4], gl_rloc[2], gl_hloc[2] = { -1, -1 };
 static int gl_clut16;           /* clut_is16 of the current CLUT row */
 static int gl_clipctl;
 
@@ -1048,6 +1205,8 @@ static void gl_resolve(int i)
 static void gl_reload(int i)
 {
     GlTarget *t = &tg[i];
+
+    gl_up_flush();
     uint32_t r[4] = { t->bp, t->bw, t->psm, gl_zbits(t->psm) };
     int d = t->depth;
 
@@ -1316,19 +1475,28 @@ static void gl_set_dmask(int m)
     }
 }
 
-static void gl_set_apass(int fd, int a)
+static void gl_set_apass(int pv, int a)
 {
     if (gs_.apass != a) {
-        GL(glUniform1i)(gl_sloc[fd], a);
+        GL(glUniform1i)(gl_sloc[pv], a);
         gs_.apass = a;
     }
 }
+
+/* Each submit's vertices and state records go after the previous submit's,
+ * in one buffer each; only a full buffer gets new storage (new storage at
+ * every submit, glBufferData, cost GPU time). gl_vbase: the first vertex of
+ * this submit's; gl_soff, gl_ssz: its records. */
+static int gl_vbase, gl_vnext;
+static GLsizeiptr gl_snext, gl_salign = 256, gl_soff, gl_ssz;
 
 /* A fetch draw reads the target it draws to: a barrier before each
  * primitive makes the previous one's pixels visible to it. */
 static void gl_draw_range(GLenum prim, int first, int count, int fetch)
 {
     int step, i;
+
+    first += gl_vbase;
 
     if (!fetch) {
         GL(glDrawArrays)(prim, first, count);
@@ -1478,9 +1646,10 @@ static void gl_prepare(const GlBatch *bt, int *sv, GlFix *f)
 }
 
 /* fixed-function state for a run of batches, then its passes */
-static void gl_emit(const GlFix *f, int first, int count)
+static void gl_emit(const GlFix *f, int first, int count, int lean)
 {
     GlTarget *C = &tg[f->ct], *Z = f->zt >= 0 ? &tg[f->zt] : NULL;
+    int pv = f->fd + 2 * lean;
 
     if (!gl_state_valid) {
         memset(&gs_, 0xFF, sizeof(gs_));
@@ -1488,7 +1657,7 @@ static void gl_emit(const GlFix *f, int first, int count)
         GL(glDrawBuffer)(GL_COLOR_ATTACHMENT0);
         GL(glEnable)(GL_SCISSOR_TEST);
         GL(glBindVertexArray)(gl_vao);
-        GL(glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, 6, gl_sbuf);
+        GL(glBindBufferRange)(GL_SHADER_STORAGE_BUFFER, 6, gl_sbuf, gl_soff, gl_ssz);
         gl_state_valid = 1;
     }
     if (gs_.ct != f->ct || gs_.zt != f->zt) {
@@ -1531,9 +1700,9 @@ static void gl_emit(const GlFix *f, int first, int count)
         GL(glBlendFuncSeparate)(f->sf, f->df, GL_ONE, GL_ZERO);
         gs_.eq = f->eq; gs_.sf = f->sf; gs_.df = f->df;
     }
-    if (gs_.prog != (int)gl_pdraw[f->fd]) {
-        GL(glUseProgram)(gl_pdraw[f->fd]);
-        gs_.prog = (int)gl_pdraw[f->fd];
+    if (gs_.prog != (int)gl_pdraw[pv]) {
+        GL(glUseProgram)(gl_pdraw[pv]);
+        gs_.prog = (int)gl_pdraw[pv];
         gs_.apass = -1;
     }
     if (f->fetch) {
@@ -1542,14 +1711,14 @@ static void gl_emit(const GlFix *f, int first, int count)
         GL(glActiveTexture)(GL_TEXTURE0);
     }
     if (f->pa) {
-        gl_set_apass(f->fd, f->apa);
+        gl_set_apass(pv, f->apa);
         gl_set_cm(f->cma[0], f->cma[1], f->cma[2], f->cma[3]);
         if (Z)
             gl_set_dmask(f->dma);
         gl_draw_range((GLenum)f->prim, first, count, f->fetch);
     }
     if (f->pb) {
-        gl_set_apass(f->fd, 2);
+        gl_set_apass(pv, 2);
         gl_set_cm(f->cmb[0], f->cmb[1], f->cmb[2], f->cmb[3]);
         if (Z)
             gl_set_dmask(f->dmb);
@@ -1586,12 +1755,39 @@ static int gl_mergeable(const GlFix *f)
     return f->pa && !f->pb && !f->fetch;
 }
 
+/* The HD replacement a batch samples (pc_gs_hdtex.inc), 0 for none. A
+ * bindless handle has to be dynamically uniform within a draw (GL_ARB_
+ * bindless_texture). NVIDIA samples per invocation anyway; other drivers
+ * (AMD/Mesa radeonsi: one handle per wave) may sample another batch's
+ * replacement, or none, when batches with different handles share a draw
+ * (suspected cause of garbled menus on the Steam Deck, issue #3). Only
+ * batches sampling the same replacement, or all none, are merged. */
+static uint64_t gl_hd_key(int b)
+{
+    const int *sv = gl_sv[gl_bsid[b]];
+
+    if (!sv[S_HD])
+        return 0;
+    return (uint64_t)(uint32_t)sv[S_HDLO] | (uint64_t)(uint32_t)sv[S_HDHI] << 32 | (uint64_t)1 << 63;
+}
+
+static void gl_submit_hdh(uint64_t h)
+{
+    int k;
+
+    for (k = 0; k < 2; k++)
+        if (gl_hloc[k] >= 0)
+            GL(glProgramUniform2ui)(gl_pdraw[k], gl_hloc[k], (GLuint)h, (GLuint)(h >> 32));
+}
+
 /* everything recorded goes to GL: CLUT loads first, then the draws */
 static void gl_submit(void)
 {
     int i, j, v;
 
     gl_flush();
+    if (gl_nb)
+        gl_up_flush();      /* (the draws recorded after them read memory; CLUT loads: gl_run) */
     gl_clut_dispatch();
     if (!gl_nb)
         return;
@@ -1633,21 +1829,46 @@ static void gl_submit(void)
         for (v = gl_b[i].first; v < gl_b[i].first + gl_b[i].count; v++)
             gl_v[v].sid = (uint32_t)id;
     }
-    GL(glBindBuffer)(GL_SHADER_STORAGE_BUFFER, gl_sbuf);
-    if (gl_sbuf_size < (GLsizeiptr)gl_nsv * (GLsizeiptr)sizeof(gl_sv[0])) {
-        gl_sbuf_size = (GLsizeiptr)GL_MAXB * (GLsizeiptr)sizeof(gl_sv[0]);
-        GL(glBufferData)(GL_SHADER_STORAGE_BUFFER, gl_sbuf_size, NULL, GL_STREAM_DRAW);
+    {
+        GLsizeiptr sb = (GLsizeiptr)gl_nsv * (GLsizeiptr)sizeof(gl_sv[0]);
+
+        GL(glBindBuffer)(GL_SHADER_STORAGE_BUFFER, gl_sbuf);
+        if (!gl_sbuf_size || gl_snext + sb > gl_sbuf_size) {
+            gl_sbuf_size = (GLsizeiptr)GL_MAXB * (GLsizeiptr)sizeof(gl_sv[0]) * 4;
+            GL(glBufferData)(GL_SHADER_STORAGE_BUFFER, gl_sbuf_size, NULL, GL_STREAM_DRAW);
+            gl_snext = 0;
+        }
+        GL(glBufferSubData)(GL_SHADER_STORAGE_BUFFER, gl_snext, sb, gl_sv);
+        GL(glBindBufferRange)(GL_SHADER_STORAGE_BUFFER, 6, gl_sbuf, gl_snext, sb);
+        gl_soff = gl_snext;
+        gl_ssz = sb;
+        gl_snext = (gl_snext + sb + gl_salign - 1) / gl_salign * gl_salign;
+        GL(glBindBuffer)(GL_ARRAY_BUFFER, gl_vbo);
+        if (gl_vnext + gl_nv > GL_MAXV) {
+            GL(glBufferData)(GL_ARRAY_BUFFER, sizeof(gl_v), NULL, GL_STREAM_DRAW);
+            gl_vnext = 0;
+        }
+        GL(glBufferSubData)(GL_ARRAY_BUFFER, (GLsizeiptr)gl_vnext * (GLsizeiptr)sizeof(GlVert), (GLsizeiptr)gl_nv * (GLsizeiptr)sizeof(GlVert), gl_v);
+        gl_vbase = gl_vnext;
+        gl_vnext += gl_nv;
     }
-    GL(glBufferSubData)(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)gl_nsv * (GLsizeiptr)sizeof(gl_sv[0]), gl_sv);
-    GL(glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, 6, gl_sbuf);
-    GL(glBindBuffer)(GL_ARRAY_BUFFER, gl_vbo);
-    GL(glBufferData)(GL_ARRAY_BUFFER, (GLsizeiptr)gl_nv * sizeof(GlVert), gl_v, GL_STREAM_DRAW);
     for (i = 0; i < gl_nb; i = j) {
+        int lean = !gl_fix[i].fetch && !gl_fix[i].rself && !gl_sv[gl_bsid[i]][S_HD];
+
         j = i + 1;
         if (gl_mergeable(&gl_fix[i]) && !getenv_nomerge())
-            while (j < gl_nb && gl_mergeable(&gl_fix[j]) && !memcmp(&gl_fix[j], &gl_fix[i], sizeof(GlFix)))
+            while (j < gl_nb && gl_mergeable(&gl_fix[j]) && !memcmp(&gl_fix[j], &gl_fix[i], sizeof(GlFix)) &&
+                   gl_hd_key(j) == gl_hd_key(i))
                 j++;
-        gl_emit(&gl_fix[i], gl_b[i].first, gl_b[j - 1].first + gl_b[j - 1].count - gl_b[i].first);
+        if (gl_hloc[0] >= 0 || gl_hloc[1] >= 0) {     /* XENO_PC_GL_HD_WAVE */
+            uint64_t h = 0;
+            int k;
+
+            for (k = i; k < j && !h; k++)
+                h = gl_hd_key(k) & ~((uint64_t)1 << 63);
+            gl_submit_hdh(h);
+        }
+        gl_emit(&gl_fix[i], gl_b[i].first, gl_b[j - 1].first + gl_b[j - 1].count - gl_b[i].first, lean);
     }
     gl_nb = 0;
     gl_nv = 0;
@@ -1759,8 +1980,8 @@ static int gl_rself_box(int i, const GsCmd *cmd, int *bx0, int *by0, int *bx1, i
     } else if (st->wmt == 2) {
         v0 = fminf(fmaxf(v0, st->minv), st->maxv); v1 = fminf(fmaxf(v1, st->minv), st->maxv);
     }
-    x0 = (int)floorf(u0) - 1; y0 = (int)floorf(v0) - 1;
-    x1 = (int)ceilf(u1) + 2; y1 = (int)ceilf(v1) + 2;
+    x0 = (int)gs_floorf(u0) - 1; y0 = (int)gs_floorf(v0) - 1;
+    x1 = (int)gs_ceilf(u1) + 2; y1 = (int)gs_ceilf(v1) + 2;
     if (whole || !(u1 >= u0) || !(v1 >= v0) || x1 - x0 > 4096 || y1 - y0 > 4096 ||
         st->wms == 0 || st->wms == 3 || st->wmt == 0 || st->wmt == 3) {
         x0 = y0 = 0;            /* wrapping, or no sense to be made: all of it */
@@ -1788,10 +2009,10 @@ static void gl_rself_wbox(int i, const GsCmd *cmd, int *bx0, int *by0, int *bx1,
         x0 = fminf(x0, cmd->v[k].x); x1 = fmaxf(x1, cmd->v[k].x);
         y0 = fminf(y0, cmd->v[k].y); y1 = fmaxf(y1, cmd->v[k].y);
     }
-    *bx0 = !(x0 >= 0) ? 0 : (int)floorf(x0) - 1;
-    *by0 = !(y0 >= 0) ? 0 : (int)floorf(y0) - 1;
-    *bx1 = !(x1 < t->w) ? t->w : (int)ceilf(x1) + 2;
-    *by1 = !(y1 < t->h) ? t->h : (int)ceilf(y1) + 2;
+    *bx0 = !(x0 >= 0) ? 0 : (int)gs_floorf(x0) - 1;
+    *by0 = !(y0 >= 0) ? 0 : (int)gs_floorf(y0) - 1;
+    *bx1 = !(x1 < t->w) ? t->w : (int)gs_ceilf(x1) + 2;
+    *by1 = !(y1 < t->h) ? t->h : (int)gs_ceilf(y1) + 2;
     if (*bx0 < 0) *bx0 = 0;
     if (*by0 < 0) *by0 = 0;
 }
@@ -2183,7 +2404,7 @@ static void gsgl_draw(const GsCmd *cmd)
              * battle BG/AP bars) and neighbouring sprites meet without gaps;
              * the texture coordinates follow the moved edges */
             float x0 = fminf(a->x, b->x), x1 = fmaxf(a->x, b->x), y0 = fminf(a->y, b->y), y1 = fmaxf(a->y, b->y);
-            float nx0 = ceilf(x0) - 0.5f, nx1 = ceilf(x1) - 0.5f, ny0 = ceilf(y0) - 0.5f, ny1 = ceilf(y1) - 0.5f;
+            float nx0 = gs_ceilf(x0) - 0.5f, nx1 = gs_ceilf(x1) - 0.5f, ny0 = gs_ceilf(y0) - 0.5f, ny1 = gs_ceilf(y1) - 0.5f;
 
             if (nx1 <= nx0 || ny1 <= ny0)
                 break;          /* covers no pixel at 1x */
@@ -2272,19 +2493,23 @@ static void gl_draw_init(void)
         vsrc[0] = "#version 430\n"; vsrc[1] = defs; vsrc[2] = glsl_vs;
         fsrc[0] = "#version 430\n"; fsrc[1] = defs; fsrc[2] = k ? "#define FRAGDEPTH 1\n" : "";
         fsrc[3] = glsl_tab; fsrc[4] = glsl_frag_mem; fsrc[5] = glsl_addr; fsrc[6] = glsl_fs;
-        gl_pdraw[k] = gl_link(gl_shader(GL_VERTEX_SHADER, vsrc, 3, "draw vs"), gl_shader(GL_FRAGMENT_SHADER, fsrc, 7, "draw fs"), "draw");
-        gl_sloc[k] = GL(glGetUniformLocation)(gl_pdraw[k], "u_apass");
+        gl_pdraw[k] = gl_link(gl_shader(GL_VERTEX_SHADER, vsrc, 3), gl_shader(GL_FRAGMENT_SHADER, fsrc, 7), "draw");
+        gl_loc(&gl_sloc[k], gl_pdraw[k], "u_apass");
+        gl_loc(&gl_hloc[k], gl_pdraw[k], "u_hdh");
+        fsrc[2] = k ? "#define FRAGDEPTH 1\n#define LEAN 1\n" : "#define LEAN 1\n";
+        gl_pdraw[k + 2] = gl_link(gl_shader(GL_VERTEX_SHADER, vsrc, 3), gl_shader(GL_FRAGMENT_SHADER, fsrc, 7), "lean draw");
+        gl_loc(&gl_sloc[k + 2], gl_pdraw[k + 2], "u_apass");
         vsrc[2] = glsl_vs_full;
         fsrc[2] = k ? "#define DEPTH 1\n" : "";
         fsrc[6] = glsl_fs_reload;
-        gl_preload[k] = gl_link(gl_shader(GL_VERTEX_SHADER, vsrc, 3, "reload vs"), gl_shader(GL_FRAGMENT_SHADER, fsrc, 7, "reload fs"), "reload");
-        gl_rloc[k] = GL(glGetUniformLocation)(gl_preload[k], "r");
+        gl_preload[k] = gl_link(gl_shader(GL_VERTEX_SHADER, vsrc, 3), gl_shader(GL_FRAGMENT_SHADER, fsrc, 7), "reload");
+        gl_loc(&gl_rloc[k], gl_preload[k], "r");
     }
     vsrc[2] = glsl_vs_full;
     fsrc[2] = glsl_fs_fbimg;
-    gl_pfbimg = gl_link(gl_shader(GL_VERTEX_SHADER, vsrc, 3, "fbimg vs"), gl_shader(GL_FRAGMENT_SHADER, fsrc, 3, "fbimg fs"), "fbimg");
-    gl_fbimg_lrc = GL(glGetUniformLocation)(gl_pfbimg, "rc");
-    gl_fbimg_lra = GL(glGetUniformLocation)(gl_pfbimg, "ra");
+    gl_pfbimg = gl_link(gl_shader(GL_VERTEX_SHADER, vsrc, 3), gl_shader(GL_FRAGMENT_SHADER, fsrc, 3), "fbimg");
+    gl_loc(&gl_fbimg_lrc, gl_pfbimg, "rc");
+    gl_loc(&gl_fbimg_lra, gl_pfbimg, "ra");
     GL(glGenVertexArrays)(1, &gl_vao);
     GL(glBindVertexArray)(gl_vao);
     GL(glGenBuffers)(1, &gl_vbo);
@@ -2313,6 +2538,13 @@ static void gl_draw_init(void)
     gl_sv = malloc(sizeof(gl_sv[0]) * GL_MAXB);
     gl_bsid = malloc(sizeof(int) * GL_MAXB);
     GL(glGenBuffers)(1, &gl_sbuf);
+    {
+        GLint a = 0;
+
+        GL(glGetIntegerv)(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &a);
+        if (a > 0)
+            gl_salign = a;
+    }
 }
 
 /* ---- host -> local ---- */
@@ -2353,6 +2585,7 @@ static int gl_fbimg(const TrxState *t, uint32_t *u)
     }
     bytes = n * (ct24 ? 3 : 4);
     memset(gl_trx_buf + bytes, 0, 4);
+    gl_up_flush();
     GL(glBindBuffer)(GL_SHADER_STORAGE_BUFFER, gl_src);
     GL(glBufferSubData)(GL_SHADER_STORAGE_BUFFER, 0, (bytes + 3) & ~3u, gl_trx_buf);
     u[7] = bytes;
@@ -2389,6 +2622,111 @@ static int gl_fbimg(const TrxState *t, uint32_t *u)
     return 1;
 }
 
+/* the queued uploads (see GL_UPQ_MAX), in one dispatch */
+static void gl_up_flush(void)
+{
+    uint32_t u[2] = { gl_upq_n, gl_upq_pix };
+
+    if (!gl_upq_n)
+        return;
+    GL(glBindBuffer)(GL_SHADER_STORAGE_BUFFER, gl_src);
+    GL(glBufferSubData)(GL_SHADER_STORAGE_BUFFER, 0, gl_upq_bytes, gl_upq_buf);
+    GL(glBindBuffer)(GL_SHADER_STORAGE_BUFFER, gl_uqbuf);
+    GL(glBufferSubData)(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)gl_upq_n * 48, gl_upq);
+    gl_upq_n = gl_upq_bytes = gl_upq_pix = 0;
+    gl_upq_stamp++;
+    gl_run(P_UPQ, u, 2, u[1]);
+}
+
+/* The 256-byte blocks of local memory an upload (P_UPLOAD's uniforms) writes,
+ * into bk (at most max); -1 for more, or when it is not a plain rectangle.
+ * (A width of 0 too: addressed as addr32 .. addr4 do.) */
+static int gl_up_blocks(const uint32_t *u, uint32_t *bk, int max)
+{
+    uint32_t bp = u[0], bw = u[1], psm = u[2], sx = u[3], sy = u[4], w = u[5], h = u[6], x, y;
+    int bx, by, n = 0;
+
+    switch (psm) {
+    case PSMCT32: case PSMCT24: case PSMZ32: case PSMZ24: case 0x1B: case 0x24: case 0x2C: bx = 8; by = 8; break;
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: bx = 16; by = 8; break;
+    case PSMT8: bx = 16; by = 16; break;
+    case PSMT4: bx = 32; by = 16; break;
+    default: return -1;
+    }
+    if (!w || !h || sx + w > 2048 || sy + h > 2048 || (w / (uint32_t)bx + 2) * (h / (uint32_t)by + 2) > (uint32_t)max)
+        return -1;
+    for (y = sy & ~(uint32_t)(by - 1); y < sy + h; y += (uint32_t)by)
+        for (x = sx & ~(uint32_t)(bx - 1); x < sx + w; x += (uint32_t)bx) {
+            uint32_t a;
+
+            switch (psm) {
+            case PSMZ32: case PSMZ24: a = addr32(bp, bw, (int)x, (int)y, blkz32) >> 6; break;
+            case PSMCT16: a = addr16(bp, bw, (int)x, (int)y, blk16) >> 7; break;
+            case PSMCT16S: a = addr16(bp, bw, (int)x, (int)y, blk16s) >> 7; break;
+            case PSMZ16: a = addr16(bp, bw, (int)x, (int)y, blkz16) >> 7; break;
+            case PSMZ16S: a = addr16(bp, bw, (int)x, (int)y, blkz16s) >> 7; break;
+            case PSMT8: a = addr8(bp, bw, (int)x, (int)y) >> 8; break;
+            case PSMT4: a = addr4(bp, bw, (int)x, (int)y) >> 9; break;
+            default: a = addr32(bp, bw, (int)x, (int)y, blk32) >> 6; break;
+            }
+            bk[n++] = a % (NPAGES * 32);
+        }
+    return n;
+}
+
+/* Queue an upload (u: P_UPLOAD's uniforms, its bytes in gl_trx_buf). One over
+ * blocks a queued upload writes goes after it: the queue is written first
+ * (the queue's uploads run side by side). Other blocks of the same pages
+ * (small textures and CLUTs packed into shared pages) join it. */
+static void gl_up_queue(const uint32_t *u)
+{
+    static uint32_t bk[4096];
+    uint32_t p0, p1, p, nb = u[7], k, *d;
+    int nbk = gl_up_blocks(u, bk, 4096), b;
+
+    if (!u[8])
+        return;
+    page_rows(u[0], u[1], u[2], (int)u[4], (int)(u[4] + (u[6] ? u[6] : 1u) - 1u), &p0, &p1);
+    if (gl_upq_n) {
+        int hit = 0;
+
+        if (nbk < 0) {
+            for (p = p0; p <= p1 && p < NPAGES && !hit; p++)
+                hit = pg_upq[p] == gl_upq_stamp;
+        } else {
+            for (b = 0; b < nbk && !hit; b++)
+                hit = bk_upq[bk[b]] == gl_upq_stamp;
+        }
+        if (hit)
+            gl_up_flush();
+    }
+    if (gl_upq_n == GL_UPQ_MAX || gl_upq_bytes + nb + 4 > GL_SRC_BYTES)
+        gl_up_flush();
+    memcpy(gl_upq_buf + gl_upq_bytes, gl_trx_buf, nb);
+    memset(gl_upq_buf + gl_upq_bytes + nb, 0, ((nb + 3) & ~3u) - nb);
+    d = &gl_upq[gl_upq_n * 12];
+    for (k = 0; k < 9; k++)
+        d[k] = u[k];
+    d[9] = gl_upq_bytes / 4;
+    d[10] = gl_upq_pix;
+    d[11] = 0;
+    for (p = p0; p <= p1 && p < NPAGES; p++)
+        pg_upq[p] = gl_upq_stamp;
+    if (nbk < 0) {
+        for (p = p0; p <= p1 && p < NPAGES; p++)
+            for (k = 0; k < 32; k++)
+                bk_upq[p * 32 + k] = gl_upq_stamp;
+    } else {
+        for (b = 0; b < nbk; b++) {
+            bk_upq[bk[b]] = gl_upq_stamp;
+            pg_upq[bk[b] / 32] = gl_upq_stamp;
+        }
+    }
+    gl_upq_n++;
+    gl_upq_bytes += (nb + 3) & ~3u;
+    gl_upq_pix += u[8];
+}
+
 static void gl_trx_dispatch(void)
 {
     const TrxState *t = &gtrx.st;
@@ -2413,12 +2751,17 @@ static void gl_trx_dispatch(void)
             page_rows(t->bp, t->bw, t->psm, (int)t->sy, (int)(t->sy + (t->h ? t->h : 1) - 1), &p0, &p1);
         gl_mem_write(p0, p1);
     }
-    memset(gl_trx_buf + gtrx.got, 0, 4);
-    GL(glBindBuffer)(GL_SHADER_STORAGE_BUFFER, gl_src);
-    GL(glBufferSubData)(GL_SHADER_STORAGE_BUFFER, 0, (gtrx.got + 3) & ~3u, gl_trx_buf);
     u[0] = t->bp; u[1] = t->bw; u[2] = t->psm; u[3] = t->sx; u[4] = t->sy;
     u[5] = t->w; u[6] = t->h; u[7] = gtrx.got; u[8] = npix;
-    gl_run(P_UPLOAD, u, 9, npix);
+    if (gl_upq_on && !gtrx.ws)
+        gl_up_queue(u);
+    else {          /* (frame-buffer pictures: replaced or squeezed next, from gl_src) */
+        gl_up_flush();
+        memset(gl_trx_buf + gtrx.got, 0, 4);
+        GL(glBindBuffer)(GL_SHADER_STORAGE_BUFFER, gl_src);
+        GL(glBufferSubData)(GL_SHADER_STORAGE_BUFFER, 0, (gtrx.got + 3) & ~3u, gl_trx_buf);
+        gl_run(P_UPLOAD, u, 9, npix);
+    }
     gsgl_stat[0]++;
     if (gtrx.ws && gtrx.got >= gtrx.expected && t->w * t->h <= GL_TMP_WORDS && gl_fbimg(t, u)) {
         /* replaced (pc_fbimg.c) */
@@ -2635,6 +2978,7 @@ static struct {
 } gp[GP_N];
 static pthread_mutex_t gp_lock = PTHREAD_MUTEX_INITIALIZER;
 static int gp_ready = -1, gp_inuse = -1;    /* gp_ready -1: show the snapshot */
+static unsigned int gp_serial;              /* changes with every frame published (gp_lock) */
 static volatile int gp_on;                  /* the window presents from the GPU */
 static int gp_snap_wanted;                  /* frame dumps / control-file shots need the 1x readback */
 static SDL_Window *gp_win;
@@ -2744,6 +3088,7 @@ void gsgl_read_async(uint32_t bp, uint32_t bw, uint32_t psm, int x0, int y0, int
         if (!shown) {
             pthread_mutex_lock(&gp_lock);
             gp_ready = -1;      /* not in a target: the window shows this readback */
+            gp_serial++;
             pthread_mutex_unlock(&gp_lock);
         } else if (!gp_snap_wanted) {
             pthread_mutex_lock(&cap_lock);
@@ -2789,6 +3134,7 @@ void gsgl_read_mem(uint32_t *out)
     gl_trx_dispatch();
     gl_submit();
     gl_mem_read(0, NPAGES - 1);
+    gl_up_flush();
     GL(glBindBuffer)(GL_SHADER_STORAGE_BUFFER, gl_mem);
     GL(glGetBufferSubData)(GL_SHADER_STORAGE_BUFFER, 0, sizeof(gs_mem), out);
 }
@@ -3030,6 +3376,8 @@ static const char *gp_fs =
 /* Window thread, in pc_video_init, with the GS context current here (just
  * made by gsgl_context): a context for win sharing its objects. On success it
  * is current on this thread and the GS context is free for the GIF thread. */
+static int gp_quit, gp_stopped;     /* gsgl_present_stop */
+
 static void *gp_thread(void *arg);
 
 int gsgl_present_init(SDL_Window *win, int snapshots)
@@ -3051,7 +3399,10 @@ int gsgl_present_init(SDL_Window *win, int snapshots)
     {
         const char *vs[1] = { gp_vs }, *fs[1] = { gp_fs };
 
-        gp_prog = gl_link(gl_shader(GL_VERTEX_SHADER, vs, 1, "present vs"), gl_shader(GL_FRAGMENT_SHADER, fs, 1, "present fs"), "present");
+        GLuint v = gl_shader(GL_VERTEX_SHADER, vs, 1), f = gl_shader(GL_FRAGMENT_SHADER, fs, 1);
+
+        gp_prog = gl_link_start(v, f);
+        gl_link_check(gp_prog, v, f, "present");
     }
     gp_uloc = GL(glGetUniformLocation)(gp_prog, "r");
     GL(glGenVertexArrays)(1, &gp_vao);
@@ -3142,6 +3493,7 @@ static int gp_publish(uint32_t bp, uint32_t bw, uint32_t psm, int x0, int y0, in
     GL(glFlush)();
     pthread_mutex_lock(&gp_lock);
     gp_ready = k;
+    gp_serial++;
     pthread_mutex_unlock(&gp_lock);
     return 1;
 }
@@ -3195,9 +3547,11 @@ void gsgl_present_snapshot(const uint32_t *rgba, int w, int h)
 }
 
 /* pc_movie_take's callback: the movie frame changed */
+static int gp_movie_new;
 static void gp_movie_upload(const uint8_t *rgba, int w, int h)
 {
     gp_upload(&gp_mtex, &gp_mw, &gp_mh, rgba, w, h);
+    gp_movie_new = 1;
 }
 
 /* Window thread, every vsync of the game's clock: wake the present thread. */
@@ -3214,7 +3568,8 @@ void gsgl_present_draw(double aspect)
 
 /* Present thread: draws the newest frame (or the movie playing) letterboxed
  * to aspect (width / height) and swaps. */
-static void gp_draw(double aspect)
+static int gp_snap_drawn;   /* a new snapshot was uploaded (gp_thread) */
+static int gp_draw(double aspect)
 {
     /* weak: gsreplay links this file without pc_movie.c */
     extern int pc_movie_take(void (*upload)(const uint8_t *, int, int), double *aspect) __attribute__((weak));
@@ -3222,17 +3577,32 @@ static void gp_draw(double aspect)
     float r[4] = { 0, 0, 1, 1 };
     double movie_aspect = 0, a = aspect;
     int k, dw, dh, vw, vh;
+    /* what the last swap showed: the window is only drawn again when that
+     * changes (a 30 fps game used to be drawn and swapped at 60, and the
+     * title or a menu that holds still at every refresh), and every 250 ms */
+    static GLuint last_tex;
+    static unsigned int last_serial;
+    static int last_dw, last_dh, drawn_once;
+    static double last_a;
+    static struct timespec last_swap;
+    unsigned int serial;
+    struct timespec now;
 
     if (!gp_on)
-        return;
+        return 0;
+    gp_movie_new = 0;
     if (pc_movie_take && pc_movie_take(gp_movie_upload, &movie_aspect) && gp_mtex) {
         tex = gp_mtex;
         a = movie_aspect;
         k = -1;
+        pthread_mutex_lock(&gp_lock);
+        serial = gp_serial;
+        pthread_mutex_unlock(&gp_lock);
     } else {
         pthread_mutex_lock(&gp_lock);
         k = gp_ready;
         gp_inuse = k;
+        serial = gp_serial;
         pthread_mutex_unlock(&gp_lock);
         if (k >= 0) {
             if (gp[k].made)
@@ -3245,6 +3615,19 @@ static void gp_draw(double aspect)
         }
     }
     SDL_GL_GetDrawableSize(gp_win, &dw, &dh);
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (drawn_once && !gp_movie_new && !gp_snap_drawn && tex == last_tex && serial == last_serial &&
+        dw == last_dw && dh == last_dh && a == last_a &&
+        (now.tv_sec - last_swap.tv_sec) * 1000 + (now.tv_nsec - last_swap.tv_nsec) / 1000000 < 250)
+        return 0;
+    drawn_once = 1;
+    gp_snap_drawn = 0;
+    last_tex = tex;
+    last_serial = serial;
+    last_dw = dw;
+    last_dh = dh;
+    last_a = a;
+    last_swap = now;
     GL(glBindFramebuffer)(GL_FRAMEBUFFER, 0);
     GL(glDisable)(GL_SCISSOR_TEST);
     GL(glDisable)(GL_DEPTH_TEST);
@@ -3275,6 +3658,7 @@ static void gp_draw(double aspect)
         }
     }
     SDL_GL_SwapWindow(gp_win);
+    return 1;
 }
 
 /* The present thread owns the window's context and swaps with vsync (swap
@@ -3296,6 +3680,11 @@ static void *gp_thread(void *arg)
         pc_log("gsgl: swap interval %d refused (%s): the picture may tear", vsync, SDL_GetError());
     pc_log("gsgl: presenting %s vsync", vsync ? "with" : "without");
     for (;;) {
+        if (__atomic_load_n(&gp_quit, __ATOMIC_ACQUIRE)) {
+            SDL_GL_MakeCurrent(gp_win, NULL);
+            __atomic_store_n(&gp_stopped, 1, __ATOMIC_RELEASE);
+            return NULL;
+        }
         double a;
 
         pthread_mutex_lock(&gp_mlock);
@@ -3317,9 +3706,24 @@ static void *gp_thread(void *arg)
         if (gp_snap_new) {
             gp_upload(&gp_stex, &gp_sw, &gp_sh, gp_snap, gp_snap_w, gp_snap_h);
             gp_snap_new = 0;
+            gp_snap_drawn = 1;
         }
         pthread_mutex_unlock(&gp_mlock);
         gp_draw(a);
     }
     return NULL;
+}
+
+/* Before the program exits: exit() unloads the GL driver, and a present
+ * thread still drawing then crashed in it. Waits for its last frame, 1 s at most. */
+void gsgl_present_stop(void)
+{
+    struct timespec ms = { 0, 1000000 };
+    int i;
+
+    if (!__atomic_load_n(&gp_on, __ATOMIC_ACQUIRE))
+        return;
+    __atomic_store_n(&gp_quit, 1, __ATOMIC_RELEASE);
+    for (i = 0; i < 1000 && !__atomic_load_n(&gp_stopped, __ATOMIC_ACQUIRE); i++)
+        nanosleep(&ms, NULL);
 }

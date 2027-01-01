@@ -375,6 +375,45 @@ texels (draw those at 1x into a 1x scratch target). A target resolved to
 `gsmem` loses resolution, so the resolve counters say which effect needs
 a fast path.
 
+Each submit's vertices and state records go after the previous submit's,
+in one buffer each (2026-12-29, from Episode II): only a full buffer gets
+new storage, and the records are bound with `glBindBufferRange`. Frame
+hashes unchanged at 1x and 3x. GPU time (RTX 3080, replay, 3x): battle 3.49 -> 1.89
+ms; woglinde and opening unchanged.
+
+Uploads that follow each other are written by one dispatch (2026-12-29,
+from Episode II, `XENO_PC_GL_NOUPQ=1` turns it off). Their bytes and
+descriptors wait in a queue (`gl_up_queue`); the queue is written
+(`gl_up_flush`) before anything else that reads or writes local memory
+(any other pass, a submit with draws, a reload, the CPU), and before an
+upload over 256-byte blocks a queued one writes. Frame hashes unchanged
+at 1x and 3x. GPU time (RTX 3080, replay, 3x): woglinde 3.29 ->
+0.26 ms, opening 2.92 -> 0.26, battle 1.89 -> 1.70.
+
+Runs of draws that use none of a snapshot of their own target (`rself`), an
+HD replacement or the destination fetch draw with a lean copy of the draw
+program (`LEAN`, the upper half of `gl_pdraw`; 2026-12-31, from Episode II):
+those paths are compiled out. Unused, they still cost every pixel of the
+common draw (registers). The draw shaders read the state record four values
+at a time (`ivec4`; `S_COUNT` is rounded up to a multiple of 4). Frame
+hashes unchanged at 1x and 3x on all four recordings (Woglinde, opening,
+battle, edge), with and without the HD replacements. Draw time per frame
+(RTX 3080, replay, each run of draws timed from an idle GPU, warm shader
+cache), 3x then 6x: Woglinde 0.143 -> 0.119 and 0.544 -> 0.447 ms, opening
+0.152 -> 0.129 and 0.566 -> 0.474, battle 0.43 -> 0.40 and 1.155 -> 1.042,
+edge 0.400 -> 0.377 and 1.116 -> 1.012. A cold shader cache makes the first
+run of a new build slower (4 more programs).
+
+The state record's fields are in the order the common draw reads them, in
+groups of four (one `ivec4` load each; 2026-12-31, from Episode II): texture
+addressing and decoding first, then the texture function, the alpha test and
+blending. Frame hashes unchanged at 1x and 3x (Woglinde, opening, battle,
+edge). Draw time per frame (RTX 3080, replay, each run of draws timed from
+an idle GPU, warm shader cache, medians of 3), 3x then 6x: Woglinde 0.119 ->
+0.115 and 0.442 -> 0.430 ms, opening 0.128 -> 0.124 and 0.471 -> 0.456,
+battle 0.391 -> 0.380 and 1.045 -> 1.011, edge 0.378 -> 0.367 and 1.017 ->
+0.986.
+
 ## Software reference and verification
 
 - The software path stays the default and the reference. The GL hooks are

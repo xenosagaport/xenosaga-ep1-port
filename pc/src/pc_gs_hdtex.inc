@@ -1907,6 +1907,13 @@ static const char *hdtex_init(void)
             pc_font_soft_shadow = 1;
     hd_bindless = 1;
     pc_log("hdtex: %u replacement textures in %s (budget %u MB)", hd_nnames, dir, (unsigned)(hd_budget >> 20));
+    /* XENO_PC_GL_HD_WAVE=1 (debugging): every draw samples one replacement
+     * (its first), as a driver may when it takes the bindless handle as
+     * uniform over the draw (AMD/Mesa per wave); shows on NVIDIA what a merge
+     * of batches with different replacements looks like on a Steam Deck */
+    if (getenv("XENO_PC_GL_HD_WAVE"))
+        return getenv("XENO_PC_TEXTURE_TINT") ? "#extension GL_ARB_bindless_texture : require\n#define HDTEX 1\n#define HDTINT 1\n#define HDWAVE 1\n"
+                                              : "#extension GL_ARB_bindless_texture : require\n#define HDTEX 1\n#define HDWAVE 1\n";
     return getenv("XENO_PC_TEXTURE_TINT") ? "#extension GL_ARB_bindless_texture : require\n#define HDTEX 1\n#define HDTINT 1\n"
                                           : "#extension GL_ARB_bindless_texture : require\n#define HDTEX 1\n";
 }

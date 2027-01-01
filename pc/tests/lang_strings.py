@@ -85,13 +85,13 @@ def entry(original, data, *, sym=None, func=None, offset=0, slot=16, file='src/f
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--m32', action='store_true', help='run as i386 instead of using the host ABI')
+    parser.add_argument('--m32', action='store_true', help='ignored: the registry holds 32-bit pointers, so the test is always i386')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='pc-test-strings-') as tmp:
         tmp = Path(tmp)
         src, exe, manifest = tmp / 'test.c', tmp / 'test', tmp / 'strings.json'
         src.write_text(HARNESS)
-        subprocess.run(['gcc', *(['-m32'] if args.m32 else []), '-O2', '-no-pie', '-D_GNU_SOURCE',
+        subprocess.run(['gcc', '-m32', '-O2', '-no-pie', '-D_GNU_SOURCE',
                         '-D_FILE_OFFSET_BITS=64', '-I', str(PC / 'include'), str(src),
                         str(PC / 'src/pc_lang.c'), str(PC / 'src/pc_lang_json.c'), '-o', str(exe)], check=True)
         same = entry(b'Same', b'Longer', func='fn')

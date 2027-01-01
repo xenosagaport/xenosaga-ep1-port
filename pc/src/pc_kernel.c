@@ -73,10 +73,10 @@ static volatile int pc_intr_nwakeup;
 /* ee_thread_t / ee_sema_t as the SDK lays them out (all 32-bit fields). */
 typedef struct {
     int status;
-    void *func;
-    void *stack;
+    uint32_t func;          /* game pointers (32-bit in both builds) */
+    uint32_t stack;
     int stack_size;
-    void *gp_reg;
+    uint32_t gp_reg;
     int initial_priority;
     int current_priority;
     unsigned int attr;
@@ -140,11 +140,11 @@ static void dump_threads(const char *why)
         if (i != pc_cur && pc_thr[i].state != TS_DORMANT && pc_thr[i].stack) {
             extern char __executable_start[], etext[];
             uintptr_t lo = (uintptr_t)pc_thr[i].stack, hi = lo + PC_THREAD_STACK;
-            uintptr_t sp = (uintptr_t)pc_thr[i].ctx.uc_mcontext.gregs[REG_ESP];
+            uintptr_t sp = (uintptr_t)pc_thr[i].ctx.uc_mcontext.gregs[PC_REG_SP];
             char line[600];
             int n = snprintf(line, sizeof(line), "     stack:"), found = 0;
 
-            for (; sp >= lo && sp + 4 <= hi && found < 24 && n < (int)sizeof(line) - 12; sp += 4) {
+            for (; sp >= lo && sp + sizeof(uintptr_t) <= hi && found < 24 && n < (int)sizeof(line) - 12; sp += 4) {
                 uintptr_t v = *(uintptr_t *)sp;
 
                 if (v >= (uintptr_t)__executable_start && v < (uintptr_t)etext) {
@@ -358,15 +358,15 @@ int CreateThread(PcEeThread *param)
 
             memset(t, 0, sizeof(*t));
             t->state = TS_DORMANT;
-            t->entry = (void (*)(void *))param->func;
+            t->entry = (void (*)(void *))PC_GPTR(param->func);
             t->priority = param->initial_priority;
-            t->stack = mmap(NULL, PC_THREAD_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (t->stack == MAP_FAILED) {
+            t->stack = pc_low_alloc(PC_THREAD_STACK);
+            if (!t->stack) {
                 t->state = TS_FREE;
                 return -1;
             }
             if (pc_trace)
-                pc_log("CreateThread %d entry %p prio %d", i, param->func, t->priority);
+                pc_log("CreateThread %d entry %p prio %d", i, PC_GPTR(param->func), t->priority);
             return i;
         }
     }
@@ -403,7 +403,7 @@ int DeleteThread(int id)
 {
     if (id <= 1 || id >= PC_MAX_THREAD || pc_thr[id].state != TS_DORMANT)
         return -1;
-    munmap(pc_thr[id].stack, PC_THREAD_STACK);
+    pc_low_free(pc_thr[id].stack, PC_THREAD_STACK);
     pc_thr[id].state = TS_FREE;
     return id;
 }

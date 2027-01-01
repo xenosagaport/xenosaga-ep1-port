@@ -119,7 +119,7 @@ int sceSifBindRpc(void *client, unsigned int rpc_number, int mode)
         return -1;
     if (client) {
         ((unsigned int *)client)[8] = rpc_number;
-        ((void **)client)[9] = client;
+        ((uint32_t *)client)[9] = PC_GADDR(client);
     }
     if (pc_trace)
         pc_log("sceSifBindRpc(0x%x)", rpc_number);

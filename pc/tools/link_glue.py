@@ -524,7 +524,8 @@ void *pc_code_ptr(int ovl, unsigned int addr)
 
 RETAIL_FILL_C = r'''
 /* Fills pc_retail_fills from the game's own files in the user's disc image
- * (XENO_ISO, else XENO_ISO2, else game/disc.iso / game/disc1.iso) before main().
+ * (XENO_ISO, else XENO_ISO2, else game/disc.iso / game/disc1.iso; .iso or .chd,
+ * read through pc_disc.c) before main().
  * Every run is checked against its FNV-1a hash; a wrong or missing disc stops
  * the program with a message instead of running with empty microcode. */
 #define _FILE_OFFSET_BITS 64        /* disc images are larger than 2 GB */
@@ -533,21 +534,31 @@ RETAIL_FILL_C = r'''
 #include <string.h>
 #include <sys/types.h>
 
+typedef struct PcDisc PcDisc;       /* pc/src/pc_disc.h */
+PcDisc *pc_disc_open(const char *path);
+void pc_disc_close(PcDisc *d);
+long long pc_disc_pread(PcDisc *d, void *buf, size_t n, unsigned long long off);
+
+static int pc_rf_read(PcDisc *f, unsigned long long off, void *buf, size_t n)
+{
+    return pc_disc_pread(f, buf, n, off) == (long long)n;
+}
+
 static unsigned int pc_rf_le32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (unsigned int)p[3] << 24; }
 
-static int pc_rf_find(FILE *f, const char *want, unsigned int *lsn, unsigned int *size)
+static int pc_rf_find(PcDisc *f, const char *want, unsigned int *lsn, unsigned int *size)
 {
     unsigned char pvd[2048], *dir;
     unsigned int rl, rs, i;
     size_t wl = strlen(want);
 
-    if (fseeko(f, (off_t)16 * 2048, SEEK_SET) || fread(pvd, 1, 2048, f) != 2048 || memcmp(pvd + 1, "CD001", 5))
+    if (!pc_rf_read(f, 16ull * 2048, pvd, 2048) || memcmp(pvd + 1, "CD001", 5))
         return 0;
     rl = pc_rf_le32(pvd + 156 + 2);
     rs = pc_rf_le32(pvd + 156 + 10);
     if (rs > (1u << 20) || !(dir = malloc(rs)))
         return 0;
-    if (fseeko(f, (off_t)rl * 2048, SEEK_SET) || fread(dir, 1, rs, f) != rs) {
+    if (!pc_rf_read(f, (unsigned long long)rl * 2048, dir, rs)) {
         free(dir);
         return 0;
     }
@@ -597,18 +608,20 @@ static void pc_rf_fail(const char *iso, const char *what)
 
 __attribute__((constructor)) static void pc_retail_fill(void)
 {
-    const char *cands[4], *iso = 0;
-    FILE *f = 0;
+    const char *cands[6], *iso = 0;
+    PcDisc *f = 0;
     int k, i;
 
     cands[0] = getenv("XENO_ISO");
     cands[1] = getenv("XENO_ISO2");
     cands[2] = "game/disc.iso";
     cands[3] = "game/disc1.iso";
+    cands[4] = "game/disc.chd";
+    cands[5] = "game/disc1.chd";
     if (!pc_retail_fills[0].dst || getenv("XENO_PC_NO_RETAIL_FILL"))
         return;
-    for (k = 0; k < 4 && !f; k++)
-        if (cands[k] && *cands[k] && (f = fopen(cands[k], "rb")))
+    for (k = 0; k < 6 && !f; k++)
+        if (cands[k] && *cands[k] && (f = pc_disc_open(cands[k])))
             iso = cands[k];
     if (!f)
         pc_rf_fail(cands[0], "cannot open the disc image");
@@ -617,8 +630,8 @@ __attribute__((constructor)) static void pc_retail_fill(void)
 
         if (!pc_rf_find(f, pc_retail_fills[i].file, &lsn, &size) ||
             pc_retail_fills[i].off + pc_retail_fills[i].size > size ||
-            fseeko(f, (off_t)lsn * 2048 + pc_retail_fills[i].off, SEEK_SET) ||
-            fread(pc_retail_fills[i].dst, 1, pc_retail_fills[i].size, f) != pc_retail_fills[i].size) {
+            !pc_rf_read(f, (unsigned long long)lsn * 2048 + pc_retail_fills[i].off, pc_retail_fills[i].dst,
+                        pc_retail_fills[i].size)) {
             char msg[256];
             snprintf(msg, sizeof(msg), "%s is missing from the disc image (wrong game or disc?)", pc_retail_fills[i].file);
             pc_rf_fail(iso, msg);
@@ -629,7 +642,7 @@ __attribute__((constructor)) static void pc_retail_fill(void)
             pc_rf_fail(iso, msg);
         }
     }
-    fclose(f);
+    pc_disc_close(f);
 }
 '''
 

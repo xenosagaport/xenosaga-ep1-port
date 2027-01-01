@@ -1,10 +1,11 @@
 # PC port: native Linux build of the game code
 
 This directory builds the decompiled game C (MAIN plus OV01, OV02, OV10, OV11
-and OV12: 348 TUs) as **one native 32-bit Linux executable**,
+and OV12: 348 TUs) as **one native Linux executable**: 64-bit
+`build-pc64/xenosaga` (what the releases use, see "64-bit build"), or 32-bit
 `build-pc/xenosaga`. It is completely separate from the PS2 matching build:
 
-- it reads `src/` and `include/` and writes only `build-pc/` (ignored by git);
+- it reads `src/` and `include/` and writes only `build-pc64/` or `build-pc/` (ignored by git);
 - the few source edits it needs are inside `#ifdef XENO_PC` / `#ifndef
   XENO_PC`, so the PS2 preprocessed output is unchanged and `ninja gate`
   still passes;
@@ -68,6 +69,45 @@ Runtime environment variables:
 | `XENO_PC_LANG_PACK=<dir>` | language pack directory containing `strings.json` and/or `movies.json` |
 | `XENO_PC_LANG_LOG=1` | log replacement archive files, unapplied program strings, and loaded and shown movie subtitle cues |
 
+### 64-bit build
+
+```bash
+python3 pc/configure.py --x86-64
+ninja -f build-pc64/build.ninja
+./build-pc64/xenosaga
+```
+
+The same program as a native x86-64 executable in `build-pc64/` (needs only
+the 64-bit SDL2; gcc must accept `-mx32`, which every multilib x86-64 gcc does
+for code that includes no system headers). The 32-bit build above is
+unchanged. It plays the same: struct layouts, saves and the GS streams are the
+same as the i386 build's.
+
+How: the game TUs and the IOP sound driver are compiled for the **x32 ABI**
+(`gcc -mx32`: x86-64 instructions with 32-bit `int`/`long`/pointers, so every
+game structure keeps the i386 layout without touching the sources), and each
+object is converted to ELF64 (`objcopy -O elf64-x86-64`) so it links with the
+platform layer, which is ordinary 64-bit code. What that needs:
+
+- Everything x32 code can see lies below 4 GB: the executable is linked at
+  0x08000000 (above the EE windows), and game thread stacks, IOP memory and
+  the threads that run game code (game main via `-Wl,--wrap=main`, the
+  device thread for the vsync callback, the IOP thread) use `MAP_32BIT`
+  memory (`pc_low_alloc`, `pc_pthread_create_game` in `pc_memory.c`). x32
+  code even does its stack arithmetic on `%esp`.
+- Structures the platform layer shares with the game hold 32-bit guest
+  pointers there (`PC_GPTR`/`PC_GADDR`): `ee_thread_t`, the VIF packet
+  (`pc_vifpk.c` converts at its entry points), the IOP thread and RPC client
+  structures, newlib's `_impure_ptr`.
+- C library calls from x32 code go through shims (`pc_core.c`,
+  `pc/tools/x32_syms.txt`): `size_t` arguments arrive with an undefined upper
+  half, x32 `va_list`s hold 32-bit pointers, `getenv` strings are copied low.
+- `pc/tools/x32reloc.py`: x32 addresses wrap at 4 GB (`sym - 0x6ffffff0`
+  reaches a table from a scratchpad pointer); those R_X86_64_32 relocations
+  become R_X86_64_32S, which write the same bytes.
+- `pc_fpu.c` decodes x86-64 instructions (REX, RIP-relative and addr32
+  operands, 16 xmm registers, 64-bit conversions) for the PS2 float rules.
+
 ## Run
 
 ```bash
@@ -102,7 +142,7 @@ full-screen fade sprites),
 `XENO_PC_IEEE=1` (plain IEEE floats on the game thread instead of PS2 float rules, see
 `pc_fpu.c`), `XENO_PC_FPE_LOG=1` (log each new place a PS2 float result or an unaligned
 16-byte move is substituted), `XENO_PC_CONTROL=<file>` (test control channel: lines of
-pad buttons `NAME[+NAME][/frames]`, `shot NAME`, `fight` (a battle with the first field enemy that has monster sets), `gameover` (the battle-lost menu on its own), `trace [N]`, `record NAME [frames]` (GIF stream for `gsreplay` into `NAME.gif`, from the next frame, default 300 frames); `<file>.frame` holds the frame count),
+pad buttons `NAME[+NAME][/frames]`, `shot NAME`, `fight` (a battle with the first field enemy that has monster sets), `autosave` (write an autosave now, as at a doorway), `gameover` (the battle-lost menu on its own), `trace [N]`, `record NAME [frames]` (GIF stream for `gsreplay` into `NAME.gif`, from the next frame, default 300 frames); `<file>.frame` holds the frame count),
 `XENO_PC_AUDIO_DUMP=<file>` (copy of the output as raw s16le 48 kHz stereo),
 `XENO_PC_AUDIO_STATS=1` (logs device underruns, IOP-thread stalls over 20 ms, stream
 half-buffers the EE did not fill in time, and per second: key-ons, voices sounding,
