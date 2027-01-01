@@ -1030,6 +1030,7 @@ typedef struct {
     pid_t pid;
     int fd;
     unsigned int used;
+    size_t bufsize;
 } IpumSlot;
 
 static IpumSlot ipum[IPUM_SLOTS];
@@ -1060,7 +1061,7 @@ static void ipum_stop(IpumSlot *s)
 static void ipum_free(IpumSlot *s)
 {
     ipum_stop(s);
-    free(s->buf);
+    pc_low_free(s->buf, s->bufsize);
     memset(s, 0, sizeof(*s));
     s->fd = -1;
 }
@@ -1166,7 +1167,9 @@ const uint8_t *pc_ipum_frame(const void *src, int size, int w, int h, int frames
         s->h = h;
         s->frames = frames;
         s->keep_all = fsize * frames <= IPUM_CACHE_MAX;
-        s->buf = malloc(s->keep_all ? fsize * frames : fsize);
+        /* the game reads the frames: 64-bit builds need them below 4 GB */
+        s->bufsize = s->keep_all ? fsize * frames : fsize;
+        s->buf = pc_low_alloc(s->bufsize);
         if (!s->buf)
             s->failed = 1;
         pc_log("movie: texture movie %dx%d, %d frames (%s)", w, h, frames, s->keep_all ? "kept" : "streamed");

@@ -36,6 +36,51 @@ static const struct {
     { 0x70000000u, 0x00004000u, "scratchpad" },
 };
 
+#ifdef __x86_64__
+#include <sys/personality.h>
+#include <unistd.h>
+#endif
+
+/* set when an EE window (or the RAM mirror) could not be mapped at its address */
+static int pc_map_failed;
+
+#ifdef __x86_64__
+/* A 64-bit process's brk heap starts anywhere in the 1 GB above the
+ * executable (an i386 one's within 32 MB), so now and then it sits on an EE
+ * window. Then run once more without address randomization: the heap follows
+ * the executable, below the windows. */
+static void pc_rerun_without_aslr(void)
+{
+    static char cmd[65536], *args[256];
+    int pers = personality(0xffffffff), n = 0;
+    FILE *f;
+    size_t len, i;
+
+    if (pers == -1 || (pers & ADDR_NO_RANDOMIZE))
+        return;
+    /* The whole command line, not main's argv: started through a bundled
+     * loader (the AppImage: ld-linux --library-path ... xenosaga),
+     * /proc/self/exe is the loader and needs its own arguments back. */
+    f = fopen("/proc/self/cmdline", "rb");
+    if (!f)
+        return;
+    len = fread(cmd, 1, sizeof(cmd) - 1, f);
+    fclose(f);
+    if (len == 0 || len == sizeof(cmd) - 1)
+        return;
+    for (i = 0; i < len; i += strlen(cmd + i) + 1) {
+        if (n == (int)(sizeof(args) / sizeof(args[0])) - 1)
+            return;
+        args[n++] = cmd + i;
+    }
+    if (personality(pers | ADDR_NO_RANDOMIZE) == -1)
+        return;
+    fprintf(stderr, "[pc] an EE window is taken: starting again without address randomization\n");
+    execv("/proc/self/exe", args);
+    personality(pers);          /* exec failed: carry on as is */
+}
+#endif
+
 __attribute__((constructor(101))) static void pc_memory_init(void)
 {
     size_t i;
@@ -50,8 +95,13 @@ __attribute__((constructor(101))) static void pc_memory_init(void)
                     got == MAP_FAILED ? strerror(errno) : "placed elsewhere");
             if (got != MAP_FAILED)
                 munmap(got, pc_windows[i].size);
+            pc_map_failed = 1;
         }
     }
+#ifdef __x86_64__
+    if (pc_map_failed)
+        pc_rerun_without_aslr();
+#endif
 }
 
 /* ---- memory and stacks the game code can address (pc_platform.h) ---- */
