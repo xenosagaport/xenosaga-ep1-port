@@ -68,6 +68,11 @@ static PFN_hdTexImage2D hd_glTexImage2D;
 static int hd_on;                   /* a pack is loaded and bindless textures work */
 int pc_font_soft_shadow;            /* soft-shadow replacements in use: xgl_font.c draws outlines as one shadow copy */
 static int hd_bindless;             /* the draw shader has HDTEX */
+/* ... and samples texture units 3 and up (HDUNIT): a draw binds its replacements, a handle is the texture's name.
+ * Each replacement has one unit in a submit, given in the order of their use (so neighbours do not clash). */
+static int hd_unit;
+#define HD_UNITS 16
+static unsigned int hd_unit_next, hd_submit = 1;   /* in this submit; its number */
 /* the GPU GS alone (gs_mem is the software GS's in the gsreplay comparison) */
 #define HD_ACTIVE (hd_on && gs_gl == 1)
 /* lookups, hashes, hits, loads, evictions, palette misses, GPU-drawn, size not in the pack, uploads mirrored, skipped */
@@ -78,7 +83,9 @@ static unsigned long hd_stat[12];
 typedef struct {
     uint64_t th, ch;                /* texture / palette hash */
     uint32_t rw, rh, bits;          /* region size (0: none), PSM | TW << 6 | TH << 10 */
-    uint32_t path;                  /* offset in hd_paths */
+    uint32_t path;                  /* offset in hd_paths (in a pack file: of the pack's own) */
+    uint32_t size;                  /* in a pack file: bytes, and where */
+    uint64_t at;
     uint32_t game;                  /* in a pc-port folder: hashed over the game's CLAMP region (hd_game_try) */
     uint32_t soft;                  /* in a soft-shadow folder: black draws of it sample blurred (hd_sample) */
 } HdName;
@@ -169,6 +176,63 @@ static int hd_parse(const char *fn, HdName *o)
     return (bits & 63) == PSMT8 || (bits & 63) == PSMT4 || ((bits & 63) == PSMCT32 && !o->ch);   /* the formats looked up */
 }
 
+static HdName *hd_name_add(const char *path)
+{
+    size_t len = strlen(path) + 1;
+
+    if (hd_nnames == hd_names_cap) {
+        hd_names_cap = hd_names_cap ? hd_names_cap * 2 : 4096;
+        hd_names = realloc(hd_names, sizeof(HdName) * hd_names_cap);
+    }
+    if (hd_paths_n + len > hd_paths_cap) {
+        hd_paths_cap = (hd_paths_cap + len) * 2;
+        hd_paths = realloc(hd_paths, hd_paths_cap);
+    }
+    memcpy(hd_paths + hd_paths_n, path, len);
+    memset(&hd_names[hd_nnames], 0, sizeof(HdName));
+    hd_names[hd_nnames].path = (uint32_t)hd_paths_n;
+    hd_paths_n += len;
+    return &hd_names[hd_nnames++];
+}
+
+/* A pack in one file (pc/tools/hd_pak.py): "XENOHDP1", the number of pictures, 0; then for each
+ * texture hash, palette hash, region width, height, bits, flags (1: pc-port, 2: soft-shadow), offset, size, 0;
+ * then the .dds files. For consoles: tens of thousands of files take long to copy and to list there. */
+static FILE *hd_pak;
+typedef struct { uint64_t th, ch; uint32_t rw, rh, bits, flags; uint64_t at; uint32_t size, pad; } HdPakEntry;
+
+static int hd_pak_open(const char *path)
+{
+    struct { char magic[8]; uint32_t n, pad; } h;
+    HdPakEntry *t = NULL;
+    uint32_t i, from = (uint32_t)hd_paths_n;
+    FILE *f = fopen(path, "rb");
+
+    if (!f)
+        return 0;
+    if (fread(&h, sizeof(h), 1, f) != 1 || memcmp(h.magic, "XENOHDP1", 8) || h.n > 1000000 ||
+        !(t = malloc(sizeof(*t) * h.n + 1)) || fread(t, sizeof(*t), h.n, f) != h.n) {
+        pc_log("hdtex: %s is not a whole pack", path);
+        free(t);
+        fclose(f);
+        return 0;
+    }
+    for (i = 0; i < h.n; i++) {
+        HdName *nm = hd_name_add(i ? "" : path);
+
+        nm->th = t[i].th; nm->ch = t[i].ch;
+        nm->rw = t[i].rw; nm->rh = t[i].rh; nm->bits = t[i].bits & 0x3FFF;
+        nm->game = t[i].flags & 1;
+        nm->soft = t[i].flags >> 1 & 1;
+        nm->at = t[i].at;
+        nm->size = t[i].size;
+        nm->path = from;
+    }
+    free(t);
+    hd_pak = f;
+    return 1;
+}
+
 static void hd_scan(const char *dir, int depth)
 {
     DIR *d = opendir(dir);
@@ -178,8 +242,7 @@ static void hd_scan(const char *dir, int depth)
         return;
     while ((e = readdir(d)) != NULL) {
         char path[4096];
-        HdName nm;
-        size_t len;
+        HdName nm, *to;
         struct stat sb;
 
         if (e->d_name[0] == '.')
@@ -192,21 +255,11 @@ static void hd_scan(const char *dir, int depth)
         }
         if (!hd_parse(e->d_name, &nm))
             continue;
-        if (hd_nnames == hd_names_cap) {
-            hd_names_cap = hd_names_cap ? hd_names_cap * 2 : 4096;
-            hd_names = realloc(hd_names, sizeof(HdName) * hd_names_cap);
-        }
-        len = strlen(path) + 1;
-        if (hd_paths_n + len > hd_paths_cap) {
-            hd_paths_cap = (hd_paths_cap + len) * 2;
-            hd_paths = realloc(hd_paths, hd_paths_cap);
-        }
-        memcpy(hd_paths + hd_paths_n, path, len);
-        nm.path = (uint32_t)hd_paths_n;
+        to = hd_name_add(path);
+        nm.path = to->path;
         nm.game = strstr(path, "/pc-port/") != NULL;
         nm.soft = strstr(path, "/soft-shadow/") != NULL;
-        hd_paths_n += len;
-        hd_names[hd_nnames++] = nm;
+        *to = nm;
     }
     closedir(d);
 }
@@ -939,11 +992,17 @@ typedef struct {
     int w, h;
     size_t bytes;
     unsigned int used;              /* frame last drawn */
+    unsigned int unit, unit_in;     /* hd_unit: its texture unit - 3, in which submit */
     /* loaded by the thread */
     uint8_t *data;
     GLenum fmt;                     /* compressed format, or GL_RGBA8 */
     int levels, block;              /* mip levels, bytes per 4x4 block (0: RGBA8) */
+    void *room;                     /* the data is in the chip's memory already (pcTexMake; no data then) */
 } HdSlot;
+
+/* (the PS4's layer: pc/ps4/loader/gl.c) */
+static void *(APIENTRY *hd_pcTexMake)(GLenum fmt, GLsizei w, GLsizei h, GLsizei levels, GLsizei block, const void *px);
+static void (APIENTRY *hd_pcTexTake)(GLenum fmt, GLsizei w, GLsizei h, GLsizei levels, GLsizei block, void *made);
 
 #define HD_MAXSLOT 8192
 static HdSlot hd_slot[HD_MAXSLOT];
@@ -959,26 +1018,19 @@ static unsigned int hd_qr, hd_qw;   /* slots queued for the thread */
 static volatile int hd_nloaded;     /* slots in state 2 */
 
 /* DDS: the base level and its mips, kept compressed (BC1/2/3/4/5/7) or as RGBA8 */
-static int hd_dds_load(HdSlot *sl, const char *path)
+static int hd_dds_read(HdSlot *sl, FILE *f, long long base, long size)
 {
-    FILE *f = fopen(path, "rb");
     uint8_t hdr[148];
     uint32_t w, h, mips, pflags, fourcc, bpp, rm, gm, bm, am, dxgi = 0;
-    long size, off = 128;
+    long off = 128;
     uint8_t *buf;
     int block = 0, l;
     GLenum fmt = 0;
     size_t need = 0;
 
-    if (!f)
+    fseeko(f, (off_t)base, SEEK_SET);
+    if (size < 128 || fread(hdr, 1, size >= 148 ? 148 : 128, f) < 128 || memcmp(hdr, "DDS ", 4))
         return 0;
-    fseek(f, 0, SEEK_END);
-    size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (size < 128 || fread(hdr, 1, size >= 148 ? 148 : 128, f) < 128 || memcmp(hdr, "DDS ", 4)) {
-        fclose(f);
-        return 0;
-    }
 #define U32(o) ((uint32_t)hdr[o] | (uint32_t)hdr[(o) + 1] << 8 | (uint32_t)hdr[(o) + 2] << 16 | (uint32_t)hdr[(o) + 3] << 24)
     h = U32(12); w = U32(16); mips = U32(28); pflags = U32(80); fourcc = U32(84);
     bpp = U32(88); rm = U32(92); gm = U32(96); bm = U32(100); am = U32(104);
@@ -1014,10 +1066,8 @@ static int hd_dds_load(HdSlot *sl, const char *path)
         if (!(pflags & 1))
             am = 0;
     }
-    if (!fmt || !w || !h || w > 16384 || h > 16384) {
-        fclose(f);
+    if (!fmt || !w || !h || w > 16384 || h > 16384)
         return -1;
-    }
     for (l = 0; l < (int)mips; l++) {
         uint32_t lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1;
         need += block ? (size_t)((lw + 3) / 4) * ((lh + 3) / 4) * block : (size_t)lw * lh * (bpp / 8);
@@ -1026,19 +1076,19 @@ static int hd_dds_load(HdSlot *sl, const char *path)
             break;
         }
     }
-    if (l == 0) {
-        fclose(f);
+    if (l == 0)
         return -1;
-    }
     mips = (uint32_t)l;
     buf = malloc(block ? need : need / (bpp / 8) * 4 + 16);
-    fseek(f, off, SEEK_SET);
+    fseeko(f, (off_t)(base + off), SEEK_SET);
     if (!buf || fread(buf, 1, need, f) != need) {
         free(buf);
-        fclose(f);
         return -1;
     }
-    fclose(f);
+    if (block && hd_pcTexMake && (sl->room = hd_pcTexMake(fmt, (GLsizei)w, (GLsizei)h, (GLsizei)mips, block, buf)) != NULL) {
+        free(buf);
+        buf = NULL;
+    }
     if (!block) {                   /* to RGBA8, in place from the end (24-bit grows) */
         size_t n = need / (bpp / 8), i;
         int sr = __builtin_ctz(rm ? rm : 1), sg = __builtin_ctz(gm ? gm : 1), sb = __builtin_ctz(bm ? bm : 1), sa = __builtin_ctz(am ? am : 1);
@@ -1063,6 +1113,24 @@ static int hd_dds_load(HdSlot *sl, const char *path)
     return 1;
 }
 
+static int hd_dds_load(HdSlot *sl, const HdName *nm)
+{
+    FILE *f;
+    long size;
+    int r;
+
+    if (nm->size)
+        return hd_dds_read(sl, hd_pak, (long long)nm->at, (long)nm->size);
+    f = fopen(hd_paths + nm->path, "rb");
+    if (!f)
+        return 0;
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    r = hd_dds_read(sl, f, 0, size);
+    fclose(f);
+    return r;
+}
+
 static void *hd_thread_main(void *arg)
 {
     (void)arg;
@@ -1077,10 +1145,11 @@ static void *hd_thread_main(void *arg)
         name = hd_slot[s].name;
         pthread_mutex_unlock(&hd_lock);
         memset(&tmp, 0, sizeof(tmp));
-        r = hd_dds_load(&tmp, hd_paths + hd_names[name].path);
+        r = hd_dds_load(&tmp, &hd_names[name]);
         pthread_mutex_lock(&hd_lock);
         if (r > 0) {
             hd_slot[s].data = tmp.data;
+            hd_slot[s].room = tmp.room;
             hd_slot[s].fmt = tmp.fmt;
             hd_slot[s].block = tmp.block;
             hd_slot[s].levels = tmp.levels;
@@ -1090,7 +1159,8 @@ static void *hd_thread_main(void *arg)
             hd_slot[s].state = 2;
         } else {
             hd_slot[s].state = 4;
-            pc_log("hdtex: cannot load %s", hd_paths + hd_names[hd_slot[s].name].path);
+            pc_log("hdtex: cannot load %016llx-%016llx of %s", (unsigned long long)hd_names[name].th, (unsigned long long)hd_names[name].ch,
+                   hd_paths + hd_names[name].path);
         }
         hd_nloaded++;
         pthread_mutex_unlock(&hd_lock);
@@ -1126,7 +1196,8 @@ static void hd_slot_free(int s)
     HdSlot *sl = &hd_slot[s];
 
     if (sl->state == 3) {
-        hd_glMakeNonResident(sl->handle);
+        if (!hd_unit)
+            hd_glMakeNonResident(sl->handle);
         GL(glDeleteTextures)(1, &sl->tex);
         hd_vram -= sl->bytes;
     }
@@ -1207,7 +1278,9 @@ static void hdtex_frame(uint32_t bp, uint32_t bw, uint32_t psm, int x0, int y0, 
             GL(glGenTextures)(1, &sl->tex);
             GL(glBindTexture)(GL_TEXTURE_2D, sl->tex);
             GL(glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, sl->levels - 1);
-            for (l = 0, p = sl->data; l < sl->levels; l++) {
+            if (sl->room)
+                hd_pcTexTake(sl->fmt, sl->w, sl->h, sl->levels, sl->block, sl->room);
+            for (l = 0, p = sl->data; p && l < sl->levels; l++) {
                 size_t n;
 
                 lw = sl->w >> l ? sl->w >> l : 1;
@@ -1224,7 +1297,7 @@ static void hdtex_frame(uint32_t bp, uint32_t bw, uint32_t psm, int x0, int y0, 
             GL(glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             GL(glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             GL(glBindTexture)(GL_TEXTURE_2D, 0);
-            sl->handle = hd_glGetTextureHandle(sl->tex);
+            sl->handle = hd_unit ? sl->tex : hd_glGetTextureHandle(sl->tex);
             if (!sl->handle) {
                 GL(glDeleteTextures)(1, &sl->tex);
                 free(sl->data);
@@ -1232,10 +1305,11 @@ static void hdtex_frame(uint32_t bp, uint32_t bw, uint32_t psm, int x0, int y0, 
                 sl->state = 4;
                 continue;
             }
-            hd_glMakeResident(sl->handle);
+            if (!hd_unit)
+                hd_glMakeResident(sl->handle);
             free(sl->data);
             sl->data = NULL;
-            up += sl->bytes;
+            up += sl->room ? 1 : sl->bytes;
             hd_vram += sl->bytes;
             sl->used = hd_frame;
             sl->state = 3;
@@ -1796,7 +1870,7 @@ static int hdtex_key(const DrawState *st, unsigned int ver, unsigned int clut_ro
 static void hdtex_fill(int *sv, int hd)
 {
     const HdCache *e;
-    const HdSlot *sl;
+    HdSlot *sl;
 
     if (!hd)
         return;
@@ -1809,6 +1883,13 @@ static void hdtex_fill(int *sv, int hd)
     sv[S_HD] = hd_names[e->name].soft ? 2 : 1;
     sv[S_HDLO] = (int)(uint32_t)sl->handle;
     sv[S_HDHI] = (int)(uint32_t)(sl->handle >> 32);
+    if (hd_unit) {
+        if (sl->unit_in != hd_submit) {
+            sl->unit_in = hd_submit;
+            sl->unit = hd_unit_next++ % HD_UNITS;
+        }
+        sv[S_HDHI] = (int)sl->unit;
+    }
     sv[S_HDX0] = e->x0;
     sv[S_HDY0] = e->y0;
     sv[S_HDW] = e->w;
@@ -1832,7 +1913,10 @@ static const char *hdtex_init(void)
         return "";
     if (!dir || !*dir)
         dir = "mods/textures";
-    hd_scan(dir, 0);
+    if (!getenv("XENO_PC_TEXTURE_PAK") || !hd_pak_open(getenv("XENO_PC_TEXTURE_PAK")))
+        hd_scan(dir, 0);
+    else
+        dir = getenv("XENO_PC_TEXTURE_PAK");
     hd_dump_dir = getenv("XENO_PC_TEXTURE_DUMP");
     if (hd_dump_dir && !*hd_dump_dir)
         hd_dump_dir = NULL;
@@ -1849,17 +1933,21 @@ static const char *hdtex_init(void)
 #endif
     if (!hd_nnames)
         return "";
-    if (!SDL_GL_ExtensionSupported("GL_ARB_bindless_texture")) {
-        pc_log("hdtex: %u replacement textures in %s, but this GL has no GL_ARB_bindless_texture: not used", hd_nnames, dir);
-        return "";
-    }
+    /* without bindless textures (the PS4's layer; XENO_PC_TEXTURE_UNIT=1 to try it): a texture unit */
+    hd_unit = getenv("XENO_PC_TEXTURE_UNIT") != NULL || !SDL_GL_ExtensionSupported("GL_ARB_bindless_texture");
+    if (hd_unit)
+        gl_hd_split = 1;
     hd_glGetTextureHandle = (PFN_hdGetTextureHandle)SDL_GL_GetProcAddress("glGetTextureHandleARB");
     hd_glMakeResident = (PFN_hdHandleResident)SDL_GL_GetProcAddress("glMakeTextureHandleResidentARB");
     hd_glMakeNonResident = (PFN_hdHandleResident)SDL_GL_GetProcAddress("glMakeTextureHandleNonResidentARB");
     hd_glCompressedTexImage2D = (PFN_hdCompressedTexImage2D)SDL_GL_GetProcAddress("glCompressedTexImage2D");
     hd_glTexImage2D = (PFN_hdTexImage2D)SDL_GL_GetProcAddress("glTexImage2D");
-    if (!hd_glGetTextureHandle || !hd_glMakeResident || !hd_glMakeNonResident || !hd_glCompressedTexImage2D || !hd_glTexImage2D)
+    if ((!hd_unit && (!hd_glGetTextureHandle || !hd_glMakeResident || !hd_glMakeNonResident)) || !hd_glCompressedTexImage2D || !hd_glTexImage2D)
         return "";
+    if (gl_ps4) {
+        hd_pcTexMake = SDL_GL_GetProcAddress("pcTexMake");
+        hd_pcTexTake = SDL_GL_GetProcAddress("pcTexTake");
+    }
     for (sz = 1024; sz < hd_nnames * 2; sz *= 2)
         ;
     hd_ntab = malloc(sizeof(int32_t) * sz);
@@ -1907,6 +1995,8 @@ static const char *hdtex_init(void)
             pc_font_soft_shadow = 1;
     hd_bindless = 1;
     pc_log("hdtex: %u replacement textures in %s (budget %u MB)", hd_nnames, dir, (unsigned)(hd_budget >> 20));
+    if (hd_unit)
+        return getenv("XENO_PC_TEXTURE_TINT") ? "#define HDTEX 1\n#define HDTINT 1\n#define HDUNIT 1\n" : "#define HDTEX 1\n#define HDUNIT 1\n";
     /* XENO_PC_GL_HD_WAVE=1 (debugging): every draw samples one replacement
      * (its first), as a driver may when it takes the bindless handle as
      * uniform over the draw (AMD/Mesa per wave); shows on NVIDIA what a merge

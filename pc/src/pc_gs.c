@@ -34,6 +34,7 @@
 
 uint32_t gs_mem[GS_MEM_WORDS] __attribute__((aligned(64)));
 unsigned int gs_stat_prims, gs_stat_pixels, gs_stat_kicks;
+static unsigned int gs_trx_count;
 
 /* ------------------------------------------------------------------ */
 /* swizzle tables                                                       */
@@ -304,6 +305,8 @@ typedef struct {
 
 static GsVertex vq[3];
 static int ds_dirty = 1;     /* setup_draw_state's inputs changed */
+static int ds_stale;         /* they changed, and gsgl_vertices knew the state they make */
+static int hot_valid;        /* hot_cur (pc_gs_gl.inc) is the registers' state */
 static unsigned int ds_serial; /* bumped at every new decoded DrawState (the GPU GS caches per serial) */
 static int vq_count, strip_parity;
 
@@ -1191,6 +1194,8 @@ static void futex_wake_all(volatile unsigned int *addr)
 {
     syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, 0x7fffffff, NULL, NULL, 0);
 }
+void pc_futex_wait(volatile unsigned int *addr, unsigned int val) { futex_wait(addr, val); }
+void pc_futex_wake(volatile unsigned int *addr) { futex_wake_all(addr); }
 /* transfer data waiting for the workers (a ring; wraps only after a drain) */
 #define ARENA_SIZE (64u << 20)
 static uint8_t *arena;
@@ -1725,6 +1730,9 @@ static void *worker_main(void *arg)
     unsigned long long t_idle = 0;
     struct gs_wstat *ws = &gs_wstat[id];
 
+#ifdef XENO_PS4
+    thread_role(THREAD_WORKER, id);
+#endif
     band_id = id;
     band_count = nworkers;
     for (;;) {
@@ -2116,7 +2124,9 @@ static uint32_t psm_bits(uint32_t psm)
 
 static void submit_draw(int type, const GsVertex *a, const GsVertex *b, const GsVertex *c)
 {
-    GsCmd *cmd = cmd_alloc();
+    static GsCmd alone;             /* the GPU GS only: nothing is queued */
+    static unsigned int alone_st;   /* alone.st is the state with this ds_serial */
+    GsCmd *cmd = gs_sw_off ? &alone : cmd_alloc();
     float y0 = a->y, y1 = a->y;
     int n = type == 0 ? 1 : (type == 1 || type == 6) ? 2 : 3, k;
     const GsVertex *vs[3] = { a, b, c };
@@ -2133,16 +2143,23 @@ static void submit_draw(int type, const GsVertex *a, const GsVertex *b, const Gs
     cmd->kind = CMD_DRAW;
     cmd->type = type;
     {   /* decoded again only after a register it depends on was written */
-        static DrawState cached;
+        static DrawState cached, now;
 
-        if (ds_dirty) {
-            setup_draw_state(&cached);
-            ds_dirty = 0;
-            ds_serial++;
+        if (ds_dirty | ds_stale) {
+            setup_draw_state(&now);
+            ds_dirty = ds_stale = hot_valid = 0;
+            if (!ds_serial || memcmp(&now, &cached, sizeof(now))) {     /* (most writes change nothing) */
+                cached = now;
+                ds_serial++;
+            }
         }
-        cmd->st = cached;
+        if (cmd != &alone || alone_st != ds_serial) {
+            cmd->st = cached;
+            cmd->st.c = &cmd->st.cx;
+            if (cmd == &alone)
+                alone_st = ds_serial;   /* (ws_squeeze: a new serial when it changes the state) */
+        }
     }
-    cmd->st.c = &cmd->st.cx;
     for (k = 0; k < n; k++) {
         cmd->v[k] = *vs[k];
         if (vs[k]->y < y0) y0 = vs[k]->y;
@@ -2489,14 +2506,12 @@ static void vertex_kick(uint32_t x, uint32_t y, uint32_t z, uint32_t f, int draw
 
 void gs_write_reg(uint32_t reg, uint64_t v)
 {
-    /* everything but the vertex attributes and transfer data feeds DrawState */
-    if (reg > 0x05 && reg != 0x0C && reg != 0x0D && reg != 0x54)
-        ds_dirty = 1;
-    else if (reg == 0x00)
-        ds_dirty = 1;
+    /* what feeds DrawState: dirty when it changes (the strips of a model come
+     * with their PRIM and settings written again every few vertices) */
+#define SET(r, val) do { uint64_t new_ = (val); if ((r) != new_) { (r) = new_; ds_dirty = 1; } } while (0)
     switch (reg) {
     case 0x00:      /* PRIM */
-        r_prim = v & 0x7FF;
+        SET(r_prim, v & 0x7FF);
         vq_count = 0;
         strip_parity = 0;
         break;
@@ -2515,40 +2530,41 @@ void gs_write_reg(uint32_t reg, uint64_t v)
     case 0x05: vertex_kick(BITS(v, 0, 16), BITS(v, 16, 16), BITS(v, 32, 32), cur_f, 1); break;
     case 0x0C: vertex_kick(BITS(v, 0, 16), BITS(v, 16, 16), BITS(v, 32, 24), BITS(v, 56, 8), 0); break;
     case 0x0D: vertex_kick(BITS(v, 0, 16), BITS(v, 16, 16), BITS(v, 32, 32), cur_f, 0); break;
-    case 0x06: case 0x07: ctx[reg - 6].tex0 = v; submit_clut(v); break;
-    case 0x08: case 0x09: ctx[reg - 8].clamp = v; break;
+    case 0x06: case 0x07: SET(ctx[reg - 6].tex0, v); submit_clut(v); break;
+    case 0x08: case 0x09: SET(ctx[reg - 8].clamp, v); break;
     case 0x0A: cur_f = BITS(v, 56, 8); break;
-    case 0x14: case 0x15: ctx[reg - 0x14].tex1 = v; break;
+    case 0x14: case 0x15: SET(ctx[reg - 0x14].tex1, v); break;
     case 0x16: case 0x17: {     /* TEX2: PSM and CLUT fields of TEX0 */
         uint64_t m = (0x3Full << 20) | (0x7FFFFFFFFull << 37) ;
         GsCtx *c = &ctx[reg - 0x16];
-        c->tex0 = (c->tex0 & ~m) | (v & m);
+        SET(c->tex0, (c->tex0 & ~m) | (v & m));
         submit_clut(c->tex0);
         break;
     }
-    case 0x18: case 0x19: ctx[reg - 0x18].xyoffset = v; break;
-    case 0x1A: r_prmodecont = v & 1; break;
-    case 0x1B: r_prmode = v & 0x7F8; break;
-    case 0x1C: r_texclut = v; break;
-    case 0x3B: r_texa = v; break;
-    case 0x3D: r_fogcol = v; break;
-    case 0x40: case 0x41: ctx[reg - 0x40].scissor = v; break;
-    case 0x42: case 0x43: ctx[reg - 0x42].alpha = v; break;
+    case 0x18: case 0x19: SET(ctx[reg - 0x18].xyoffset, v); break;
+    case 0x1A: SET(r_prmodecont, v & 1); break;
+    case 0x1B: SET(r_prmode, v & 0x7F8); break;
+    case 0x1C: SET(r_texclut, v); break;
+    case 0x3B: SET(r_texa, v); break;
+    case 0x3D: SET(r_fogcol, v); break;
+    case 0x3F: break;   /* TEXFLUSH */
+    case 0x40: case 0x41: SET(ctx[reg - 0x40].scissor, v); break;
+    case 0x42: case 0x43: SET(ctx[reg - 0x42].alpha, v); break;
     case 0x45: r_dthe = v; break;
-    case 0x46: r_colclamp = v & 1; break;
-    case 0x47: case 0x48: ctx[reg - 0x47].test = v; break;
-    case 0x49: r_pabe = v & 1; break;
-    case 0x4A: case 0x4B: ctx[reg - 0x4A].fba = v; break;
+    case 0x46: SET(r_colclamp, v & 1); break;
+    case 0x47: case 0x48: SET(ctx[reg - 0x47].test, v); break;
+    case 0x49: SET(r_pabe, v & 1); break;
+    case 0x4A: case 0x4B: SET(ctx[reg - 0x4A].fba, v); break;
     case 0x4C: case 0x4D:
-        ctx[reg - 0x4C].frame = v;
+        SET(ctx[reg - 0x4C].frame, v);
         if (gs_trace_draws > 0)
             pc_log("FRAME_%d = fbp %u (path %d)", reg - 0x4C + 1, (unsigned)(v & 0x1FF) * 32, cur_path);
         break;
-    case 0x4E: case 0x4F: ctx[reg - 0x4E].zbuf = v; break;
+    case 0x4E: case 0x4F: SET(ctx[reg - 0x4E].zbuf, v); break;
     case 0x50: r_bitbltbuf = v; break;
     case 0x51: r_trxpos = v; break;
     case 0x52: r_trxreg = v; break;
-    case 0x53: r_trxdir = v; trx_start(); break;
+    case 0x53: r_trxdir = v; gs_trx_count++; trx_start(); break;
     case 0x54: trx_data((const uint8_t *)&v, 8); break;
     case 0x7F:      /* NOP; the PC build's widescreen marker (game.c, the field radar) */
         if (BITS(v, 32, 32) == 0x58574D4Bu)
@@ -2557,8 +2573,9 @@ void gs_write_reg(uint32_t reg, uint64_t v)
     case 0x61:      /* FINISH */
         *(volatile uint64_t *)(uintptr_t)0x12001000u |= 2;
         break;
-    default: break;
+    default: ds_dirty = 1; break;
     }
+#undef SET
 }
 
 /* ------------------------------------------------------------------ */
@@ -2571,6 +2588,8 @@ typedef struct {
 } GifPath;
 
 static GifPath gif[4];
+
+static void gsgl_vertices(const uint64_t *q, uint32_t n, int keep);
 
 static void gif_packed(const uint64_t *q, uint32_t r)
 {
@@ -2638,6 +2657,19 @@ static void gif_transfer_now(int path, const void *data, uint32_t count)
         }
         switch (g->flg) {
         case 0:     /* PACKED */
+            if (g->nreg == 3 && !g->reg && (g->regs & 0xFFF) == 0x412 && gs_sw_off && count - i >= 3 &&
+                (r_prim & 7) >= 3 && (r_prim & 7) <= 5 && gs_trace_draws <= 0) {
+                /* ST, RGBAQ, XYZF2: what VU1 sends, nearly every vertex */
+                uint32_t n = (count - i) / 3;
+
+                if (n > g->nloop)
+                    n = g->nloop;
+                g->nloop -= n;
+                /* (the next tag starts a new primitive: nothing is left over) */
+                gsgl_vertices(&q[i * 2], n, !(g->nloop == 0 && i + n * 3 < count && (q[(i + n * 3) * 2] >> 46 & 1)));
+                i += n * 3;
+                break;
+            }
             gif_packed(&q[i * 2], (g->regs >> (g->reg * 4)) & 15);
             i++;
             if (++g->reg >= g->nreg) {
@@ -2736,12 +2768,31 @@ static void gs_capture_now(uint64_t pmode, uint64_t dispfb, uint64_t display)
     int dbx = (int)((dispfb >> 32) & 0x7FF), dby = (int)((dispfb >> 43) & 0x7FF);
     int magh = (int)((display >> 23) & 0xF) + 1, magv = (int)((display >> 27) & 3) + 1;
     int dw = (int)((display >> 32) & 0xFFF) + 1, dh = (int)((display >> 44) & 0x7FF) + 1;
-    int w = dw / magh, h = dh / magv, k = ro_take_free();
-    unsigned int seq = ++ro_next_seq;
+    int w = dw / magh, h = dh / magv, k;
+    unsigned int seq;
     GsCmd *cmd;
+    static uint64_t last[3];
+
+    /* The GPU GS: asked again for the picture it has just handed over (pc_video.c asks at every vsync
+     * while the last buffer drawn into is the one on show). It would be shown anew, and on a console
+     * that is a second picture to keep the beat of. */
+    if (gs_gl == 1 && gif_threaded) {
+        static unsigned int prims, trx;
+
+        if (last[0] == pmode && last[1] == dispfb && last[2] == display && prims == gs_stat_prims && trx == gs_trx_count)
+            return;
+        last[0] = pmode;
+        last[1] = dispfb;
+        last[2] = display;
+        prims = gs_stat_prims;
+        trx = gs_trx_count;
+    }
+    k = ro_take_free();
+    seq = ++ro_next_seq;
 
     if (k < 0) {
         pc_stat_readout[1]++;
+        last[0] = last[1] = last[2] = ~0ull;    /* (not handed over) */
         return;
     }
     pc_stat_readout[0]++;
@@ -2821,15 +2872,78 @@ int gs_capture_take(const uint32_t **pixels, int *w, int *h)
 #define GQ_CAPTURE 5                       /* header path value: snapshot the displayed buffer */
 #define GQ_MEMSYNC 6                       /* header path value: GL local memory -> gs_mem (recording) */
 static uint64_t (*gq)[2];
-static volatile unsigned int gq_w, gq_r;    /* in quadwords */
-static volatile int gq_sleeping;
-static int gif_threaded;
+/* in quadwords; each on its own cache line: the two threads write them all the time */
+static volatile unsigned int gq_w __attribute__((aligned(64)));
+static volatile unsigned int gq_r __attribute__((aligned(64)));
+static volatile int gq_sleeping __attribute__((aligned(64)));
+static int gif_threaded __attribute__((aligned(64)));
+static unsigned int gq_pend;                /* device thread: kicks written after gq_w, not published yet */
+static unsigned int gq_r_seen;              /* device thread: gq_r as last read */
+unsigned int gs_sent;                       /* transfers so far (device thread; pc_graphics.c compares) */
+
+/* VU1 kicks (thousands of small packets a frame) are handed over in bundles;
+ * every other queue entry, and the end of each DMA transfer, hands over
+ * what is waiting. */
+void gs_send_kicks(void)
+{
+    if (!gq_pend)
+        return;
+    __atomic_store_n(&gq_w, gq_w + gq_pend, __ATOMIC_SEQ_CST);
+    gq_pend = 0;
+    if (__atomic_load_n(&gq_sleeping, __ATOMIC_SEQ_CST))
+        futex_wake_all(&gq_w);
+}
+
+/* device thread, at the end of a DMA transfer */
+void gs_kicks_flush(void)
+{
+    if (pc_vuq)
+        pc_vuq_flush();
+    else
+        gs_send_kicks();
+}
+
+/* A kicked packet of n quadwords, from the 16 KiB VU1 memory (it wraps there
+ * and in the queue) straight into the queue. */
+static void gq_kick(const uint8_t *vu_mem, uint32_t addr, uint32_t n)
+{
+    uint32_t w = gq_w + gq_pend, done = 0;
+
+    if (w - gq_r_seen + n + 1 > GQ_QWORDS) {       /* (gq_r_seen may be far behind) */
+        gq_r_seen = __atomic_load_n(&gq_r, __ATOMIC_ACQUIRE);
+        if (w - gq_r_seen + n + 1 > GQ_QWORDS) {
+            unsigned long long t0 = __builtin_ia32_rdtsc();
+
+            gs_send_kicks();
+            while (w - (gq_r_seen = __atomic_load_n(&gq_r, __ATOMIC_ACQUIRE)) + n + 1 > GQ_QWORDS)
+                __builtin_ia32_pause();
+            pc_tsc_gqfull += __builtin_ia32_rdtsc() - t0;
+        }
+    }
+    gq[w % GQ_QWORDS][0] = 1;
+    gq[w % GQ_QWORDS][1] = n;
+    w++;
+    while (done < n) {
+        uint32_t pos = (w + done) % GQ_QWORDS, from = (addr + done) & 0x3FF, run = n - done;
+
+        if (run > GQ_QWORDS - pos)
+            run = GQ_QWORDS - pos;
+        if (run > 0x400 - from)
+            run = 0x400 - from;
+        memcpy(gq[pos], vu_mem + from * 16, (size_t)run * 16);
+        done += run;
+    }
+    gq_pend += n + 1;
+    if (gq_pend >= 512)
+        gs_send_kicks();
+}
 
 static void gq_put(const void *q, uint32_t count, int path)
 {
     const uint64_t *src = q;
     uint32_t done = 0;
 
+    gs_send_kicks();
     while (done < count) {
         uint32_t n = count - done, w, room;
 
@@ -2862,11 +2976,16 @@ static void gq_put(const void *q, uint32_t count, int path)
     }
 }
 
+unsigned long long pc_tsc_gifidle;
 static void *gif_thread_main(void *arg)
 {
-    int idle = 0;
+    int idle = 0, waits = 0;
+    unsigned long long t0 = 0;
 
     (void)arg;
+#ifdef XENO_PS4
+    thread_role(THREAD_GIF, 0);
+#endif
     for (;;) {
         unsigned int r = gq_r, w = __atomic_load_n(&gq_w, __ATOMIC_ACQUIRE);
 
@@ -2874,6 +2993,10 @@ static void *gif_thread_main(void *arg)
             gsgl_thread_start();    /* XENO_PC_RENDERER=gl: the GL context moves here */
 
         if (r == w) {
+            if (!waits) {
+                waits = 1;
+                t0 = __builtin_ia32_rdtsc();
+            }
             if (!idle && woke_w != ring_w)
                 wake_workers();
             if (gs_gl == 1 && (idle & 255) == 0)
@@ -2892,6 +3015,10 @@ static void *gif_thread_main(void *arg)
             continue;
         }
         idle = 0;
+        if (waits) {
+            waits = 0;
+            pc_tsc_gifidle += __builtin_ia32_rdtsc() - t0;
+        }
         while (r != w) {
             int path = (int)gq[r % GQ_QWORDS][0];
             uint32_t n = (uint32_t)gq[r % GQ_QWORDS][1], k;
@@ -2942,6 +3069,14 @@ enum { REC_GIF = 1, REC_RESET = 2, REC_PRESENT = 3, REC_END = 4 };
  * packet. Device thread only, in order with the GIF data. */
 void gif_reset_paths(void)
 {
+    if (pc_vuq)
+        pc_vuq_reset();
+    else
+        gif_send_reset();
+}
+
+void gif_send_reset(void)
+{
     if (rec_file)
         rec_put(REC_RESET, 0, NULL, 0);
     if (gif_threaded) {
@@ -2963,6 +3098,14 @@ void gif_reset_paths(void)
 /* Device thread, in order with the GIF data: snapshot the displayed buffer
  * once everything queued so far is drawn. */
 void gs_capture_request(uint64_t pmode, uint64_t dispfb, uint64_t display)
+{
+    if (pc_vuq)
+        pc_vuq_capture(pmode, dispfb, display);
+    else
+        gs_send_capture(pmode, dispfb, display);
+}
+
+void gs_send_capture(uint64_t pmode, uint64_t dispfb, uint64_t display)
 {
     if (gif_threaded) {
         uint32_t w;
@@ -3058,6 +3201,7 @@ void gs_record_start(const char *path, unsigned int frames)
     snprintf(rec_ctl_path, sizeof(rec_ctl_path), "%s", path);
     rec_ctl_frames = frames ? frames : 300;
     rec_ctl_pending = 1;
+    pc_vuq_off();
 }
 
 /* Display side, once per presented frame (device thread). */
@@ -3118,6 +3262,15 @@ void gs_record_frame(unsigned int frame_no)
 
 void gif_transfer(int path, const void *data, uint32_t count)
 {
+    gs_sent++;
+    if (pc_vuq)
+        pc_vuq_gif(path, data, count);
+    else
+        gif_send(path, data, count);
+}
+
+void gif_send(int path, const void *data, uint32_t count)
+{
     if (rec_file)
         rec_put(REC_GIF, (uint32_t)path, data, count);
     if (gif_threaded)
@@ -3168,6 +3321,8 @@ int gs_ring_reached(unsigned int mark) { return !nworkers || (int)(ring_min_r() 
  * drawn it (device thread: the display readout). */
 void gs_flush(void)
 {
+    if (pc_vuq)
+        pc_vuq_drain();
     if (gif_threaded)
         while (__atomic_load_n(&gq_r, __ATOMIC_ACQUIRE) != gq_w)
             __builtin_ia32_pause();
@@ -3183,7 +3338,7 @@ void gif_xgkick(const uint8_t *vu_mem, uint32_t addr)
     for (;;) {
         const uint64_t *t = (const uint64_t *)(vu_mem + (addr & 0x3FF) * 16);
         uint64_t lo = t[0];
-        uint32_t nloop = lo & 0x7FFF, flg = (lo >> 58) & 3, nreg = (lo >> 60) & 15, n, k;
+        uint32_t nloop = lo & 0x7FFF, flg = (lo >> 58) & 3, nreg = (lo >> 60) & 15, n;
         int eop = (lo >> 15) & 1;
 
         if (!nreg)
@@ -3196,14 +3351,27 @@ void gif_xgkick(const uint8_t *vu_mem, uint32_t addr)
                 { extern void pc_vif_dump(const char *); pc_vif_dump("XGKICK without EOP"); }
             break;
         }
-        for (k = 0; k <= n; k++, addr++)
-            memcpy(&pkt[(total + k) * 2], vu_mem + (addr & 0x3FF) * 16, 16);
+        addr += n + 1;
         total += n + 1;
         if (eop)
             break;
     }
-    if (total)
-        gif_transfer(1, pkt, total);
+    if (!total)
+        return;
+    if (gif_threaded && !rec_file) {
+        if (!pc_vuq)            /* (the device thread's: counted when the program was queued) */
+            gs_sent++;
+        gq_kick(vu_mem, start, total);
+        return;
+    }
+    {
+        uint32_t k;
+
+        for (k = 0; k < total; k++)
+            memcpy(&pkt[k * 2], vu_mem + ((start + k) & 0x3FF) * 16, 16);
+    }
+    gs_sent++;
+    gif_send(1, pkt, total);
 }
 
 __attribute__((constructor)) static void gs_init(void)
@@ -3254,6 +3422,8 @@ __attribute__((constructor)) static void gs_init(void)
             if (gq && pthread_create(&gt, NULL, gif_thread_main, NULL) == 0) {
                 pthread_detach(gt);
                 gif_threaded = 1;
+                if (gs_gl)
+                    pc_vuq_start();
             }
         }
         for (i = 0; i < nworkers; i++) {

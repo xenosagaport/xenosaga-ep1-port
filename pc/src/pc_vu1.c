@@ -25,6 +25,7 @@
 #include <math.h>
 #include <xmmintrin.h>
 #include <emmintrin.h>
+#include <pthread.h>
 
 #include "pc_platform.h"
 #include "pc_gs.h"
@@ -43,7 +44,7 @@ typedef union {
 #define HIST 8
 #define AFTER(a, b) ((int32_t)((a) - (b)) > 0)      /* a later than b */
 
-static struct {
+typedef struct {
     Vec vf[32];
     Vec acc;
     uint16_t vi[16];
@@ -60,7 +61,12 @@ static struct {
     uint32_t mac_val[HIST], clip_val[HIST];
     unsigned int mac_n, clip_n;
     uint32_t clip_base, mac_base, sticky, mac_or;   /* mac_or: every MAC since FSSET */
-} vu;
+} VuState;
+
+/* The code below works on a state it is handed (V): the interpreter on vu
+ * itself, translated programs on a local copy, which the compiler can keep
+ * in registers. The flag histories are always vu's own. */
+static VuState vu;
 
 static uint8_t vu1_mem[0x4000] __attribute__((aligned(16)));
 static uint8_t vu1_code[0x4000] __attribute__((aligned(8)));
@@ -128,36 +134,44 @@ static inline void store_masked(Vec *d, v4f r, unsigned dest)
 /* ------------------------------------------------------------------ */
 /* lazy pipelines                                                       */
 
-static inline float q_now(void)
+static inline __attribute__((always_inline)) float q_now(VuState *const V)
 {
-    if (vu.q_busy && !AFTER(vu.q_ready, vu.cycle)) {
-        vu.q = vu.q_pending;
-        vu.q_busy = 0;
+    if (V->q_busy && !AFTER(V->q_ready, V->cycle)) {
+        V->q = V->q_pending;
+        V->q_busy = 0;
     }
-    return vu.q;
+    return V->q;
 }
 
-static inline float p_now(void)
+static inline __attribute__((always_inline)) float p_now(VuState *const V)
 {
-    if (vu.p_busy && !AFTER(vu.p_ready, vu.cycle)) {
-        vu.p = vu.p_pending;
-        vu.p_busy = 0;
+    if (V->p_busy && !AFTER(V->p_ready, V->cycle)) {
+        V->p = V->p_pending;
+        V->p_busy = 0;
     }
-    return vu.p;
+    return V->p;
 }
 
 static int uses_mac;        /* resident code reads MAC/status flags */
 
-static inline void mac_push(uint32_t m)
+static inline __attribute__((always_inline)) void mac_push(VuState *const V, int st, uint32_t m)
 {
+    if (st) {               /* newest first */
+        V->mac_val[4] = V->mac_val[3];
+        V->mac_val[3] = V->mac_val[2];
+        V->mac_val[2] = V->mac_val[1];
+        V->mac_val[1] = V->mac_val[0];
+        V->mac_val[0] = m;
+        return;
+    }
     unsigned k = vu.mac_n++ & (HIST - 1);
 
-    vu.mac_at[k] = vu.cycle + 4;
+    vu.mac_at[k] = V->cycle + 4;
     vu.mac_val[k] = m;
     vu.mac_or |= m;
 }
 
-static uint32_t mac_now(void)
+static uint32_t mac_now(uint32_t cycle)
 {
     uint32_t v = vu.mac_base;
     unsigned k, n = vu.mac_n < HIST ? vu.mac_n : HIST;
@@ -165,15 +179,15 @@ static uint32_t mac_now(void)
     /* newest entry that is already visible: walk back from the newest */
     for (k = 0; k < n; k++) {
         unsigned e = (vu.mac_n - 1 - k) & (HIST - 1);
-        if (!AFTER(vu.mac_at[e], vu.cycle))
+        if (!AFTER(vu.mac_at[e], cycle))
             return vu.mac_val[e];
     }
     return n == HIST ? vu.mac_val[vu.mac_n & (HIST - 1)] : v;
 }
 
-static uint32_t status_now(void)
+static uint32_t status_of(uint32_t m)
 {
-    uint32_t m = mac_now(), st = 0;
+    uint32_t st = 0;
 
     uint32_t sticky = vu.sticky;
 
@@ -184,16 +198,24 @@ static uint32_t status_now(void)
     return st | (sticky & 0xFC0);
 }
 
-static inline void clip_push(uint32_t c)
+static inline __attribute__((always_inline)) void clip_push(VuState *const V, int st, uint32_t c)
 {
+    if (st) {
+        V->clip_val[4] = V->clip_val[3];
+        V->clip_val[3] = V->clip_val[2];
+        V->clip_val[2] = V->clip_val[1];
+        V->clip_val[1] = V->clip_val[0];
+        V->clip_val[0] = c & 0xFFFFFF;
+        return;
+    }
     unsigned k = vu.clip_n++ & (HIST - 1);
 
-    vu.clip_at[k] = vu.cycle + 4;
+    vu.clip_at[k] = V->cycle + 4;
     vu.clip_val[k] = c & 0xFFFFFF;
 }
 
 /* clip visible at the current cycle */
-static uint32_t clip_now(void)
+static uint32_t clip_now(uint32_t cycle)
 {
     uint32_t v = vu.clip_base;
     unsigned k, n = vu.clip_n < HIST ? vu.clip_n : HIST;
@@ -201,7 +223,7 @@ static uint32_t clip_now(void)
     /* newest entry that is already visible: walk back from the newest */
     for (k = 0; k < n; k++) {
         unsigned e = (vu.clip_n - 1 - k) & (HIST - 1);
-        if (!AFTER(vu.clip_at[e], vu.cycle))
+        if (!AFTER(vu.clip_at[e], cycle))
             return vu.clip_val[e];
     }
     return n == HIST ? vu.clip_val[vu.clip_n & (HIST - 1)] : v;
@@ -213,10 +235,10 @@ static inline uint32_t clip_latest(void)
     return vu.clip_n ? vu.clip_val[(vu.clip_n - 1) & (HIST - 1)] : vu.clip_base;
 }
 
-static inline __attribute__((always_inline)) void need_vf(int r)
+static inline __attribute__((always_inline)) void need_vf(VuState *const V, int r)
 {
-    if (AFTER(vu.vf_ready[r], vu.cycle))
-        vu.cycle = vu.vf_ready[r];
+    if (AFTER(V->vf_ready[r], V->cycle))
+        V->cycle = V->vf_ready[r];
 }
 
 /* ------------------------------------------------------------------ */
@@ -245,15 +267,23 @@ typedef struct {
     uint8_t uop, opk, bc, dest, fd, fs, ft, to_acc, setmac, scale;
     uint8_t lop, ldest, it, is, id, fsf, ftf;
     uint8_t ibit, ebit;
-    uint8_t ns;             /* translated code: reads proven not to stall (NS_*) */
+    /* translated code (st = 1): no clock; what each read sees was worked out
+     * in advance (vu1gen, "timing worked out in advance") */
+    uint8_t st;
+    uint8_t qv, pv;         /* Q/P read: 1 the pending result, 0 the one before */
+    uint8_t cv, mv;         /* CLIP/MAC flag read: how many results back */
     int32_t imm;            /* immediate, or absolute branch target */
     float loi;
 } Dec;
 
-/* Dec.ns: the source register's last write is at least 4 pairs back on
- * every path (vu1gen proves it), so need_vf() is a no-op there */
-enum { NS_UFS = 1, NS_UFT = 2, NS_LIS = 4, NS_LIT = 8 };
-#define NEED(bit, r) do { if (!(d->ns & (bit))) need_vf(r); } while (0)
+#define NEED(r) do { if (!d->st) need_vf(V, r); } while (0)
+
+/* what is still in flight at some point of a program */
+typedef struct {
+    uint8_t vf[32];             /* cycles until the register is ready */
+    uint8_t q, p;               /* cycles until the pending Q/P shows, 0: it has */
+    uint8_t clip[4], mac[4];    /* same for the newest CLIP/MAC results, newest first */
+} Tim;
 
 static Dec dec[2048];
 static uint8_t dec_ok[2048];
@@ -499,73 +529,71 @@ static const Dec *decode(uint32_t pc)
 /* ------------------------------------------------------------------ */
 /* upper execution: result held until the lower op has read its sources */
 
-typedef struct { int valid, to_acc, reg, setmac; unsigned dest; v4f v; } UpRes;   /* a local of pair_body */
+typedef struct { int valid, to_acc, reg, setmac, st; unsigned dest; v4f v; } UpRes;   /* a local of pair_body */
 
 static inline uint32_t mac_flags(v4f r, unsigned dest)
 {
     /* movmskps gives x in bit 0; the MAC flag has x in bit 3 */
-    static const uint8_t rev[16] = { 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
-    unsigned s = rev[_mm_movemask_ps((__m128)r)] & dest;
-    unsigned z = rev[_mm_movemask_ps(_mm_cmpeq_ps((__m128)r, _mm_setzero_ps()))] & dest;
+    __m128 t = _mm_shuffle_ps((__m128)r, (__m128)r, 0x1B);
+    unsigned s = _mm_movemask_ps(t), z = _mm_movemask_ps(_mm_cmpeq_ps(t, _mm_setzero_ps()));
 
-    return z | s << 4;
+    return (z | s << 4) & (dest | dest << 4);
 }
 
-static inline __attribute__((always_inline)) void exec_upper(const Dec *d, UpRes *upp)
+static inline __attribute__((always_inline)) void exec_upper(VuState *const V, const Dec *d, UpRes *upp)
 {
     v4f a, b, r;
 
     upp->valid = 0;
+    upp->st = d->st;
     switch (d->uop) {
     case U_NOP:
         return;
     case U_CLIP: {
-        uint32_t c;
-        float w;
-        Vec *s = &vu.vf[d->fs];
+        static const uint8_t spread[8] = { 0, 1, 4, 5, 16, 17, 20, 21 };
+        __m128 s, w, t;
+        unsigned over, under;
 
-        NEED(NS_UFS, d->fs);
-        NEED(NS_UFT, d->ft);
-        w = fabsf(vu.vf[d->ft].f[3]);
-        c = (clip_latest() << 6) & 0xFFFFFF;
-        if (s->f[0] > w) c |= 1;
-        if (s->f[0] < -w) c |= 2;
-        if (s->f[1] > w) c |= 4;
-        if (s->f[1] < -w) c |= 8;
-        if (s->f[2] > w) c |= 16;
-        if (s->f[2] < -w) c |= 32;
-        clip_push(c);
+        NEED(d->fs);
+        NEED(d->ft);
+        s = (__m128)V->vf[d->fs].v;
+        t = (__m128)V->vf[d->ft].v;
+        w = _mm_and_ps(_mm_shuffle_ps(t, t, 0xFF), (__m128)_mm_set1_epi32(0x7FFFFFFF));
+        /* x, y, z above w: bits 0, 2, 4; below -w: bits 1, 3, 5 */
+        over = _mm_movemask_ps(_mm_cmpgt_ps(s, w)) & 7;
+        under = _mm_movemask_ps(_mm_cmplt_ps(s, _mm_xor_ps(w, _mm_set1_ps(-0.0f)))) & 7;
+        clip_push(V, d->st, (d->st ? V->clip_val[0] : clip_latest()) << 6 | spread[over] | spread[under] << 1);
         return;
     }
     case U_ITOF: {
         static const float sc[4] = { 1.0f, 1.0f / 16, 1.0f / 4096, 1.0f / 32768 };
-        NEED(NS_UFS, d->fs);
-        r = __builtin_convertvector(vu.vf[d->fs].vi, v4f) * bcast(sc[d->scale]);
+        NEED(d->fs);
+        r = __builtin_convertvector(V->vf[d->fs].vi, v4f) * bcast(sc[d->scale]);
         break;
     }
     case U_FTOI: {
         static const float sc[4] = { 1.0f, 16.0f, 4096.0f, 32768.0f };
         __m128 f;
         __m128i t;
-        NEED(NS_UFS, d->fs);
+        NEED(d->fs);
         /* cvttps2dq gives 0x80000000 out of range (and for NaN): flip it to
          * 0x7FFFFFFF where the value is >= 2^31, saturating like the VU */
-        f = _mm_mul_ps((__m128)vu.vf[d->fs].v, _mm_set1_ps(sc[d->scale]));
+        f = _mm_mul_ps((__m128)V->vf[d->fs].v, _mm_set1_ps(sc[d->scale]));
         t = _mm_cvttps_epi32(f);
         t = _mm_xor_si128(t, _mm_castps_si128(_mm_cmpge_ps(f, _mm_set1_ps(2147483648.0f))));
         r = (v4f)t;
         break;
     }
     case U_ABS:
-        NEED(NS_UFS, d->fs);
-        r = (v4f)(vu.vf[d->fs].vi & (v4i){ 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF });
+        NEED(d->fs);
+        r = (v4f)(V->vf[d->fs].vi & (v4i){ 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF });
         break;
     case U_OPMULA: case U_OPMSUB: {
-        Vec s = vu.vf[d->fs], t = vu.vf[d->ft];
+        Vec s = V->vf[d->fs], t = V->vf[d->ft];
         v4f x = { s.f[1], s.f[2], s.f[0], 0 }, y = { t.f[2], t.f[0], t.f[1], 0 };
-        NEED(NS_UFS, d->fs);
-        NEED(NS_UFT, d->ft);
-        r = d->uop == U_OPMULA ? clampv(x * y) : clampv(vu.acc.v - x * y);
+        NEED(d->fs);
+        NEED(d->ft);
+        r = d->uop == U_OPMULA ? x * y : clampv(V->acc.v - x * y);
         upp->valid = 1;
         upp->to_acc = d->uop == U_OPMULA;
         upp->reg = d->fd;
@@ -575,20 +603,27 @@ static inline __attribute__((always_inline)) void exec_upper(const Dec *d, UpRes
         return;
     }
     default:
-        NEED(NS_UFS, d->fs);
-        a = vu.vf[d->fs].v;
+        NEED(d->fs);
+        a = V->vf[d->fs].v;
         switch (d->opk) {
-        case OPK_REG: NEED(NS_UFT, d->ft); b = vu.vf[d->ft].v; break;
-        case OPK_BC: NEED(NS_UFT, d->ft); b = bcast(vu.vf[d->ft].f[d->bc]); break;
-        case OPK_Q: b = bcast(q_now()); break;
-        default: b = bcast(vu.i); break;
+        case OPK_REG: NEED(d->ft); b = V->vf[d->ft].v; break;
+        case OPK_BC: NEED(d->ft); b = bcast(V->vf[d->ft].f[d->bc]); break;
+        case OPK_Q: b = bcast(d->st ? (d->qv ? V->q_pending : V->q) : q_now(V)); break;
+        default: b = bcast(V->i); break;
         }
         switch (d->uop) {
-        case U_ADD: r = clampv(a + b); break;
-        case U_SUB: r = clampv(a - b); break;
-        case U_MUL: r = clampv(a * b); break;
-        case U_MADD: r = clampv(vu.acc.v + a * b); break;
-        case U_MSUB: r = clampv(vu.acc.v - a * b); break;
+        case U_ADD: r = a + b; goto sum;
+        case U_SUB: r = a - b; goto sum;
+        case U_MUL: r = a * b; goto sum;
+        case U_MADD: r = V->acc.v + a * b; goto sum;
+        case U_MSUB: r = V->acc.v - a * b;
+        sum:
+            /* ACC may hold an infinity: whatever is made from it is clamped
+             * on its way to a register, which gives what clamping at every
+             * step gives (an overflow stays one) */
+            if (!d->to_acc)
+                r = clampv(r);
+            break;
         case U_MAX: r = (v4f)_mm_max_ps((__m128)a, (__m128)b); break;
         default: r = (v4f)_mm_min_ps((__m128)a, (__m128)b); break;
         }
@@ -602,19 +637,20 @@ static inline __attribute__((always_inline)) void exec_upper(const Dec *d, UpRes
     upp->v = r;
 }
 
-static inline __attribute__((always_inline)) void upper_commit(UpRes *upp)
+static inline __attribute__((always_inline)) void upper_commit(VuState *const V, UpRes *upp)
 {
     if (!upp->valid)
         return;
     upp->valid = 0;
     if (upp->to_acc) {
-        store_masked(&vu.acc, upp->v, upp->dest);
+        store_masked(&V->acc, upp->v, upp->dest);
     } else if (upp->reg) {
-        store_masked(&vu.vf[upp->reg], upp->v, upp->dest);
-        vu.vf_ready[upp->reg] = vu.cycle + 4;
+        store_masked(&V->vf[upp->reg], upp->v, upp->dest);
+        if (!upp->st)
+            V->vf_ready[upp->reg] = V->cycle + 4;
     }
-    if (upp->setmac && uses_mac)
-        mac_push(mac_flags(upp->v, upp->dest));
+    if (upp->setmac && (upp->st || uses_mac))
+        mac_push(V, upp->st, mac_flags(upp->v, upp->dest));
 }
 
 /* ------------------------------------------------------------------ */
@@ -622,48 +658,66 @@ static inline __attribute__((always_inline)) void upper_commit(UpRes *upp)
 
 static int branch_pending, branch_target;
 
-static inline void set_vi(int r, uint32_t v)
+static inline __attribute__((always_inline)) void set_vi_(VuState *const V, int r, uint32_t v)
 {
     if (r)
-        vu.vi[r] = (uint16_t)v;
+        V->vi[r] = (uint16_t)v;
 }
 
-static inline void write_vf(int r, unsigned dest, v4f v)
+static inline __attribute__((always_inline)) void write_vf_(VuState *const V, const Dec *d, int r, unsigned dest, v4f v)
 {
     if (!r)
         return;
-    store_masked(&vu.vf[r], v, dest);
-    vu.vf_ready[r] = vu.cycle + 4;
+    store_masked(&V->vf[r], v, dest);
+    if (!d->st)
+        V->vf_ready[r] = V->cycle + 4;
 }
+
+#define write_vf(...) write_vf_(V, d, __VA_ARGS__)
+#define set_vi(...) set_vi_(V, __VA_ARGS__)
 
 static inline float vfin(float f)
 {
     return f > FLT_MAX ? FLT_MAX : f < -FLT_MAX ? -FLT_MAX : f != f ? FLT_MAX : f;
 }
 
-static void p_set(float v, int lat)
+static inline __attribute__((always_inline)) void p_set_(VuState *const V, int st, float v, int lat)
 {
-    if (vu.p_busy && AFTER(vu.p_ready, vu.cycle))
-        vu.cycle = vu.p_ready;
-    p_now();
-    vu.p_pending = vfin(v);
-    vu.p_ready = vu.cycle + lat;
-    vu.p_busy = 1;
+    if (st) {               /* (waits for the one before, which shows now) */
+        V->p = V->p_pending;
+        V->p_pending = vfin(v);
+        return;
+    }
+    if (V->p_busy && AFTER(V->p_ready, V->cycle))
+        V->cycle = V->p_ready;
+    p_now(V);
+    V->p_pending = vfin(v);
+    V->p_ready = V->cycle + lat;
+    V->p_busy = 1;
 }
 
-static void q_set(float v, int lat)
+static inline __attribute__((always_inline)) void q_set_(VuState *const V, int st, float v, int lat)
 {
-    if (vu.q_busy && AFTER(vu.q_ready, vu.cycle))
-        vu.cycle = vu.q_ready;
-    q_now();
-    vu.q_pending = vfin(v);
-    vu.q_ready = vu.cycle + lat;
-    vu.q_busy = 1;
+    if (st) {               /* (waits for the one before, which shows now) */
+        V->q = V->q_pending;
+        V->q_pending = vfin(v);
+        return;
+    }
+    if (V->q_busy && AFTER(V->q_ready, V->cycle))
+        V->cycle = V->q_ready;
+    q_now(V);
+    V->q_pending = vfin(v);
+    V->q_ready = V->cycle + lat;
+    V->q_busy = 1;
 }
 
+#define q_set(...) q_set_(V, d->st, __VA_ARGS__)
+#define p_set(...) p_set_(V, d->st, __VA_ARGS__)
+#define CLIP_SEEN (d->st ? V->clip_val[d->cv] : clip_now(V->cycle))
+#define MAC_SEEN (d->st ? V->mac_val[d->mv] : mac_now(V->cycle))
 #define take_branch(t) (*bpend = 1, *btgt = (t))
 
-static void store_fields(Vec *m, const Vec *s, unsigned dest)
+static inline __attribute__((always_inline)) void store_fields(Vec *m, const Vec *s, unsigned dest)
 {
     store_masked(m, s->v, dest);
 }
@@ -673,10 +727,17 @@ static void store_fields(Vec *m, const Vec *s, unsigned dest)
 static int kcap_on, kcap_n;
 static struct { uint32_t addr; uint8_t mem[0x4000]; } *kcap;
 
+static int vu1_timing(void)
+{
+    static int v = -1;
+
+    if (__builtin_expect(v < 0, 0))
+        v = getenv("XENO_PC_GSSTAT") != NULL;
+    return v;
+}
+
 static void xgkick(uint32_t addr)
 {
-    unsigned long long t0 = __builtin_ia32_rdtsc();
-
     if (kcap_on) {
         if (kcap_n < KCAP_MAX) {
             kcap[kcap_n].addr = addr;
@@ -687,130 +748,135 @@ static void xgkick(uint32_t addr)
     }
 
     pc_stat_xgkick++;
+    if (vu1_timing()) {
+        unsigned long long t0 = __builtin_ia32_rdtsc();
+
+        gif_xgkick(vu1_mem, addr);
+        pc_tsc_kick += __builtin_ia32_rdtsc() - t0;
+        return;
+    }
     gif_xgkick(vu1_mem, addr);
-    pc_tsc_kick += __builtin_ia32_rdtsc() - t0;
 }
 
-static inline __attribute__((always_inline)) void exec_lower(const Dec *d, uint32_t pc, int *bpend, int *btgt)
+static inline __attribute__((always_inline)) void exec_lower(VuState *const V, const Dec *d, uint32_t pc, int *bpend, int *btgt)
 {
     int it = d->it, is = d->is;
     Vec *s;
 
     switch (d->lop) {
     case L_NOP: return;
-    case L_LQ: write_vf(it, d->ldest, mem_qw(vu.vi[is] + d->imm)->v); return;
-    case L_SQ: NEED(NS_LIS, is); store_fields(mem_qw(vu.vi[it] + d->imm), &vu.vf[is], d->ldest); return;
+    case L_LQ: write_vf(it, d->ldest, mem_qw(V->vi[is] + d->imm)->v); return;
+    case L_SQ: NEED(is); store_fields(mem_qw(V->vi[it] + d->imm), &V->vf[is], d->ldest); return;
     case L_ILW: case L_ILWR: {
-        Vec *m = mem_qw(vu.vi[is] + (d->lop == L_ILW ? d->imm : 0));
+        Vec *m = mem_qw(V->vi[is] + (d->lop == L_ILW ? d->imm : 0));
         int k;
         for (k = 0; k < 4; k++)
             if (d->ldest & (8 >> k)) { set_vi(it, m->u[k] & 0xFFFF); break; }
         return;
     }
     case L_ISW: case L_ISWR: {
-        Vec *m = mem_qw(vu.vi[is] + (d->lop == L_ISW ? d->imm : 0));
+        Vec *m = mem_qw(V->vi[is] + (d->lop == L_ISW ? d->imm : 0));
         int k;
         for (k = 0; k < 4; k++)
-            if (d->ldest & (8 >> k)) m->u[k] = vu.vi[it];
+            if (d->ldest & (8 >> k)) m->u[k] = V->vi[it];
         return;
     }
-    case L_IADDIU: set_vi(it, vu.vi[is] + d->imm); return;
-    case L_ISUBIU: set_vi(it, vu.vi[is] - d->imm); return;
-    case L_IADD: set_vi(d->id, vu.vi[is] + vu.vi[it]); return;
-    case L_ISUB: set_vi(d->id, vu.vi[is] - vu.vi[it]); return;
-    case L_IADDI: set_vi(it, vu.vi[is] + d->imm); return;
-    case L_IAND: set_vi(d->id, vu.vi[is] & vu.vi[it]); return;
-    case L_IOR: set_vi(d->id, vu.vi[is] | vu.vi[it]); return;
-    case L_FCEQ: set_vi(1, clip_now() == (uint32_t)d->imm); return;
-    case L_FCSET: clip_push((uint32_t)d->imm); return;
-    case L_FCAND: set_vi(1, (clip_now() & (uint32_t)d->imm) != 0); return;
-    case L_FCOR: set_vi(1, ((clip_now() | (uint32_t)d->imm) & 0xFFFFFF) == 0xFFFFFF); return;
-    case L_FCGET: set_vi(it, clip_now() & 0xFFF); return;
-    case L_FSEQ: set_vi(it, (status_now() & 0xFFF) == (uint32_t)d->imm); return;
+    case L_IADDIU: set_vi(it, V->vi[is] + d->imm); return;
+    case L_ISUBIU: set_vi(it, V->vi[is] - d->imm); return;
+    case L_IADD: set_vi(d->id, V->vi[is] + V->vi[it]); return;
+    case L_ISUB: set_vi(d->id, V->vi[is] - V->vi[it]); return;
+    case L_IADDI: set_vi(it, V->vi[is] + d->imm); return;
+    case L_IAND: set_vi(d->id, V->vi[is] & V->vi[it]); return;
+    case L_IOR: set_vi(d->id, V->vi[is] | V->vi[it]); return;
+    case L_FCEQ: set_vi(1, CLIP_SEEN == (uint32_t)d->imm); return;
+    case L_FCSET: clip_push(V, d->st, (uint32_t)d->imm); return;
+    case L_FCAND: set_vi(1, (CLIP_SEEN & (uint32_t)d->imm) != 0); return;
+    case L_FCOR: set_vi(1, ((CLIP_SEEN | (uint32_t)d->imm) & 0xFFFFFF) == 0xFFFFFF); return;
+    case L_FCGET: set_vi(it, CLIP_SEEN & 0xFFF); return;
+    case L_FSEQ: set_vi(it, (status_of(MAC_SEEN) & 0xFFF) == (uint32_t)d->imm); return;
     case L_FSSET: vu.sticky = (uint32_t)d->imm & 0xFC0; vu.mac_or = 0; return;
-    case L_FSAND: set_vi(it, status_now() & (uint32_t)d->imm); return;
-    case L_FSOR: set_vi(it, ((status_now() | (uint32_t)d->imm) & 0xFFF) == 0xFFF); return;
-    case L_FMEQ: set_vi(it, (mac_now() & 0xFFFF) == vu.vi[is]); return;
-    case L_FMAND: set_vi(it, mac_now() & vu.vi[is]); return;
-    case L_FMOR: set_vi(it, ((mac_now() | vu.vi[is]) & 0xFFFF) == 0xFFFF); return;
+    case L_FSAND: set_vi(it, status_of(MAC_SEEN) & (uint32_t)d->imm); return;
+    case L_FSOR: set_vi(it, ((status_of(MAC_SEEN) | (uint32_t)d->imm) & 0xFFF) == 0xFFF); return;
+    case L_FMEQ: set_vi(it, (MAC_SEEN & 0xFFFF) == V->vi[is]); return;
+    case L_FMAND: set_vi(it, MAC_SEEN & V->vi[is]); return;
+    case L_FMOR: set_vi(it, ((MAC_SEEN | V->vi[is]) & 0xFFFF) == 0xFFFF); return;
     case L_B: take_branch(d->imm); return;
     case L_BAL: take_branch(d->imm); set_vi(it, pc + 2); return;
-    case L_JR: take_branch(vu.vi[is] & 0x7FF); return;
-    case L_JALR: take_branch(vu.vi[is] & 0x7FF); set_vi(it, pc + 2); return;
-    case L_IBEQ: if (vu.vi[it] == vu.vi[is]) take_branch(d->imm); return;
-    case L_IBNE: if (vu.vi[it] != vu.vi[is]) take_branch(d->imm); return;
-    case L_IBLTZ: if ((int16_t)vu.vi[is] < 0) take_branch(d->imm); return;
-    case L_IBGTZ: if ((int16_t)vu.vi[is] > 0) take_branch(d->imm); return;
-    case L_IBLEZ: if ((int16_t)vu.vi[is] <= 0) take_branch(d->imm); return;
-    case L_IBGEZ: if ((int16_t)vu.vi[is] >= 0) take_branch(d->imm); return;
-    case L_MOVE: NEED(NS_LIS, is); write_vf(it, d->ldest, vu.vf[is].v); return;
+    case L_JR: take_branch(V->vi[is] & 0x7FF); return;
+    case L_JALR: take_branch(V->vi[is] & 0x7FF); set_vi(it, pc + 2); return;
+    case L_IBEQ: if (V->vi[it] == V->vi[is]) take_branch(d->imm); return;
+    case L_IBNE: if (V->vi[it] != V->vi[is]) take_branch(d->imm); return;
+    case L_IBLTZ: if ((int16_t)V->vi[is] < 0) take_branch(d->imm); return;
+    case L_IBGTZ: if ((int16_t)V->vi[is] > 0) take_branch(d->imm); return;
+    case L_IBLEZ: if ((int16_t)V->vi[is] <= 0) take_branch(d->imm); return;
+    case L_IBGEZ: if ((int16_t)V->vi[is] >= 0) take_branch(d->imm); return;
+    case L_MOVE: NEED(is); write_vf(it, d->ldest, V->vf[is].v); return;
     case L_MR32: {
-        Vec t;
-        NEED(NS_LIS, is);
-        s = &vu.vf[is];
-        t.u[0] = s->u[1]; t.u[1] = s->u[2]; t.u[2] = s->u[3]; t.u[3] = s->u[0];
-        write_vf(it, d->ldest, t.v);
+        v4f t;
+        NEED(is);
+        t = V->vf[is].v;
+        write_vf(it, d->ldest, (v4f)_mm_shuffle_ps((__m128)t, (__m128)t, _MM_SHUFFLE(0, 3, 2, 1)));
         return;
     }
-    case L_LQI: write_vf(it, d->ldest, mem_qw(vu.vi[is])->v); set_vi(is, vu.vi[is] + 1); return;
-    case L_SQI: NEED(NS_LIS, is); store_fields(mem_qw(vu.vi[it]), &vu.vf[is], d->ldest); set_vi(it, vu.vi[it] + 1); return;
-    case L_LQD: set_vi(is, vu.vi[is] - 1); write_vf(it, d->ldest, mem_qw(vu.vi[is])->v); return;
-    case L_SQD: NEED(NS_LIS, is); set_vi(it, vu.vi[it] - 1); store_fields(mem_qw(vu.vi[it]), &vu.vf[is], d->ldest); return;
+    case L_LQI: write_vf(it, d->ldest, mem_qw(V->vi[is])->v); set_vi(is, V->vi[is] + 1); return;
+    case L_SQI: NEED(is); store_fields(mem_qw(V->vi[it]), &V->vf[is], d->ldest); set_vi(it, V->vi[it] + 1); return;
+    case L_LQD: set_vi(is, V->vi[is] - 1); write_vf(it, d->ldest, mem_qw(V->vi[is])->v); return;
+    case L_SQD: NEED(is); set_vi(it, V->vi[it] - 1); store_fields(mem_qw(V->vi[it]), &V->vf[is], d->ldest); return;
     case L_DIV: {
         float a, b;
-        NEED(NS_LIS, is); NEED(NS_LIT, it);
-        a = vu.vf[is].f[d->fsf]; b = vu.vf[it].f[d->ftf];
+        NEED(is); NEED(it);
+        a = V->vf[is].f[d->fsf]; b = V->vf[it].f[d->ftf];
         q_set(b != 0.0f ? a / b : ((a < 0) != (signbit(b) != 0) ? -FLT_MAX : FLT_MAX), 7);
         return;
     }
-    case L_SQRT: NEED(NS_LIT, it); q_set(sqrtf(fabsf(vu.vf[it].f[d->ftf])), 7); return;
+    case L_SQRT: NEED(it); q_set(sqrtf(fabsf(V->vf[it].f[d->ftf])), 7); return;
     case L_RSQRT: {
         float a, b;
-        NEED(NS_LIS, is); NEED(NS_LIT, it);
-        a = vu.vf[is].f[d->fsf]; b = sqrtf(fabsf(vu.vf[it].f[d->ftf]));
+        NEED(is); NEED(it);
+        a = V->vf[is].f[d->fsf]; b = sqrtf(fabsf(V->vf[it].f[d->ftf]));
         q_set(b != 0.0f ? a / b : (a < 0 ? -FLT_MAX : FLT_MAX), 13);
         return;
     }
-    case L_WAITQ: if (vu.q_busy && AFTER(vu.q_ready, vu.cycle)) vu.cycle = vu.q_ready; q_now(); return;
-    case L_MTIR: NEED(NS_LIS, is); set_vi(it, vu.vf[is].u[d->fsf] & 0xFFFF); return;
+    case L_WAITQ: if (d->st) return; if (V->q_busy && AFTER(V->q_ready, V->cycle)) V->cycle = V->q_ready; q_now(V); return;
+    case L_MTIR: NEED(is); set_vi(it, V->vf[is].u[d->fsf] & 0xFFFF); return;
     case L_MFIR: {
-        int32_t v = (int16_t)vu.vi[is];
+        int32_t v = (int16_t)V->vi[is];
         write_vf(it, d->ldest, (v4f)(v4i){ v, v, v, v });
         return;
     }
     case L_RNEXT: case L_RGET: {
         uint32_t r;
-        memcpy(&r, &vu.r, 4);
+        memcpy(&r, &V->r, 4);
         if (d->lop == L_RNEXT) {
             int x = (r >> 4) & 1, y = (r >> 22) & 1;
             r = (((r << 1) | (x ^ y)) & 0x7FFFFF) | 0x3F800000;
-            memcpy(&vu.r, &r, 4);
+            memcpy(&V->r, &r, 4);
         }
         write_vf(it, d->ldest, (v4f)(v4i){ (int)r, (int)r, (int)r, (int)r });
         return;
     }
     case L_RINIT: {
-        uint32_t r = (vu.vf[is].u[d->fsf] & 0x7FFFFF) | 0x3F800000;
-        memcpy(&vu.r, &r, 4);
+        uint32_t r = (V->vf[is].u[d->fsf] & 0x7FFFFF) | 0x3F800000;
+        memcpy(&V->r, &r, 4);
         return;
     }
     case L_RXOR: {
         uint32_t r;
-        memcpy(&r, &vu.r, 4);
-        r = ((r ^ vu.vf[is].u[d->fsf]) & 0x7FFFFF) | 0x3F800000;
-        memcpy(&vu.r, &r, 4);
+        memcpy(&r, &V->r, 4);
+        r = ((r ^ V->vf[is].u[d->fsf]) & 0x7FFFFF) | 0x3F800000;
+        memcpy(&V->r, &r, 4);
         return;
     }
-    case L_MFP: write_vf(it, d->ldest, bcast(p_now())); return;
+    case L_MFP: write_vf(it, d->ldest, bcast(d->st ? (d->pv ? V->p_pending : V->p) : p_now(V))); return;
     case L_XTOP: set_vi(it, vu1_top); return;
     case L_XITOP: set_vi(it, vu1_itop); return;
-    case L_XGKICK: xgkick(vu.vi[is]); return;
-    case L_WAITP: if (vu.p_busy && AFTER(vu.p_ready, vu.cycle)) vu.cycle = vu.p_ready; p_now(); return;
+    case L_XGKICK: xgkick(V->vi[is]); return;
+    case L_WAITP: if (d->st) return; if (V->p_busy && AFTER(V->p_ready, V->cycle)) V->cycle = V->p_ready; p_now(V); return;
     default: break;
     }
     /* EFU */
-    NEED(NS_LIS, is);
-    s = &vu.vf[is];
+    NEED(is);
+    s = &V->vf[is];
     {
         float x = s->f[0], y = s->f[1], z = s->f[2], f = s->f[d->fsf];
         float sq = x * x + y * y + z * z;
@@ -837,24 +903,24 @@ static inline __attribute__((always_inline)) void exec_lower(const Dec *d, uint3
 /* One instruction pair: the interpreter loop body and the translated code
  * (vu1_aot.inc) share it, so both have exactly the same semantics; in the
  * translated code d is a compile-time constant and the switches fold away. */
-static inline __attribute__((always_inline)) void pair_body(const Dec *d, uint32_t pc, int *bpend, int *btgt)
+static inline __attribute__((always_inline)) void pair_body(VuState *const V, const Dec *d, uint32_t pc, int *bpend, int *btgt)
 {
     UpRes u;
 
     if (d->uop != U_NOP) {
-        exec_upper(d, &u);
+        exec_upper(V, d, &u);
         if (d->ibit) {
-            upper_commit(&u);
-            vu.i = d->loi;
+            upper_commit(V, &u);
+            V->i = d->loi;
         } else {
             if (d->lop != L_NOP)
-                exec_lower(d, pc, bpend, btgt);
-            upper_commit(&u);
+                exec_lower(V, d, pc, bpend, btgt);
+            upper_commit(V, &u);
         }
     } else if (d->ibit) {
-        vu.i = d->loi;
+        V->i = d->loi;
     } else if (d->lop != L_NOP) {
-        exec_lower(d, pc, bpend, btgt);
+        exec_lower(V, d, pc, bpend, btgt);
     }
 }
 
@@ -872,7 +938,7 @@ static void vu1_interp(int end_after, long guard, uint32_t entry)
         int take = bpend, target = btgt;
 
         bpend = 0;
-        pair_body(d, vu.pc, &bpend, &btgt);
+        pair_body(&vu, d, vu.pc, &bpend, &btgt);
         vu.vi[0] = 0;
         vu.cycle++;
         guard++;
@@ -898,7 +964,89 @@ static void vu1_interp(int end_after, long guard, uint32_t entry)
 
 #ifndef VU1_GEN
 /* ---- ahead-of-time translated microcode (generated by vu1gen) ---- */
+#define X16(X, k) X(k) X(k + 1) X(k + 2) X(k + 3) X(k + 4) X(k + 5) X(k + 6) X(k + 7) X(k + 8) X(k + 9) \
+    X(k + 10) X(k + 11) X(k + 12) X(k + 13) X(k + 14) X(k + 15)
+
+/* A program starts with nothing in flight (vu1_exec). L's flag histories
+ * are kept newest first, so every index is a constant. */
+static inline __attribute__((always_inline)) void vu_take(VuState *L)
+{
+#define X(k) L->vf[k].v = vu.vf[k].v;
+    X16(X, 0) X16(X, 16)
+#undef X
+#define X(k) L->vi[k] = vu.vi[k];
+    X16(X, 0)
+#undef X
+    L->vf[0].v = (v4f){ 0, 0, 0, 1 };
+    L->vi[0] = 0;
+    L->acc.v = vu.acc.v;
+    L->i = vu.i;
+    L->r = vu.r;
+    L->q = L->q_pending = vu.q;
+    L->p = L->p_pending = vu.p;
+    L->clip_val[0] = L->clip_val[1] = L->clip_val[2] = L->clip_val[3] = L->clip_val[4] = vu.clip_base;
+    L->mac_val[0] = L->mac_val[1] = L->mac_val[2] = L->mac_val[3] = L->mac_val[4] = vu.mac_base;
+}
+
+static inline __attribute__((always_inline)) void vu_give(const VuState *L)
+{
+#define X(k) vu.vf[k].v = L->vf[k].v;
+    X16(X, 0) X16(X, 16)
+#undef X
+#define X(k) vu.vi[k] = L->vi[k];
+    X16(X, 0)
+#undef X
+    vu.acc.v = L->acc.v;
+    vu.i = L->i;
+    vu.r = L->r;
+    vu.q = vu.q_pending = L->q_pending;
+    vu.p = vu.p_pending = L->p_pending;
+    vu.clip_base = L->clip_val[0];
+    if (uses_mac)
+        vu.mac_base = L->mac_val[0];
+}
+
+/* The interpreter takes over in the middle of a program: vu_give has been
+ * done; this puts back what is still in flight. */
+static __attribute__((noinline)) void vu_give_rest(const Tim *w, float q, float p, const uint32_t *clip, const uint32_t *mac)
+{
+    int k, n;
+
+    for (k = 1; k < 32; k++)
+        vu.vf_ready[k] = vu.cycle + w->vf[k];
+    if (w->q)
+        vu.q = q, vu.q_busy = 1, vu.q_ready = vu.cycle + w->q;
+    if (w->p)
+        vu.p = p, vu.p_busy = 1, vu.p_ready = vu.cycle + w->p;
+    for (n = 0; n < 4 && w->clip[n]; n++)
+        ;
+    vu.clip_base = clip[n];
+    for (k = n - 1; k >= 0; k--) {
+        vu.clip_val[vu.clip_n & (HIST - 1)] = clip[k];
+        vu.clip_at[vu.clip_n++ & (HIST - 1)] = vu.cycle + w->clip[k];
+    }
+    if (!uses_mac)
+        return;
+    for (n = 0; n < 4 && w->mac[n]; n++)
+        ;
+    vu.mac_base = mac[n];
+    for (k = n - 1; k >= 0; k--) {
+        vu.mac_val[vu.mac_n & (HIST - 1)] = mac[k];
+        vu.mac_at[vu.mac_n++ & (HIST - 1)] = vu.cycle + w->mac[k];
+    }
+}
+
+/* gcc needs more than 11 GB to keep a local copy in registers through the
+ * longest programs: there the copy stays in memory. */
+#ifdef __clang__
+#define VU_COPY VuState L
+#else
+static VuState vu_copy;
+#define VU_COPY
+#define L vu_copy
+#endif
 #include "vu1_aot.inc"
+#undef L
 
 static int8_t code_owner[2048];             /* AOT image owning each address, -1 none */
 static uint32_t blob_owned[AOT_NBLOBS];
@@ -968,13 +1116,47 @@ static void aot_note_mpg(uint32_t at, uint32_t n, const void *src)
  * compares registers, VU1 memory and the kicked GIF packets. */
 static int aot_check = -1;
 
-static void mac_norm(__typeof__(vu) *s)
+static void state_norm(VuState *s)
 {
-    s->mac_base = s->mac_n ? s->mac_val[(s->mac_n - 1) & (HIST - 1)] : s->mac_base;
-    s->mac_n = 0;
-    s->mac_or = 0;
+    /* as at the end of a program: everything in flight has landed, and the
+     * clock means nothing */
+    if (s->q_busy) s->q = s->q_pending;
+    if (s->p_busy) s->p = s->p_pending;
+    if (s->clip_n) s->clip_base = s->clip_val[(s->clip_n - 1) & (HIST - 1)];
+    if (s->mac_n) s->mac_base = s->mac_val[(s->mac_n - 1) & (HIST - 1)];
+    s->q_busy = s->p_busy = 0;
+    s->q_pending = s->p_pending = 0;
+    s->q_ready = s->p_ready = s->cycle = 0;
+    s->clip_n = s->mac_n = s->mac_or = 0;
+    memset(s->vf_ready, 0, sizeof(s->vf_ready));
     memset(s->mac_at, 0, sizeof(s->mac_at));
     memset(s->mac_val, 0, sizeof(s->mac_val));
+    memset(s->clip_at, 0, sizeof(s->clip_at));
+    memset(s->clip_val, 0, sizeof(s->clip_val));
+}
+
+/* One program. Only a jump to a place no entry was found for (vu1gen,
+ * find_entries) leaves the translated code; the interpreter finishes it. */
+static int aot_run(int b, uint32_t pc)
+{
+    long guard = 0;
+    int end_after = -1;
+    static int told;
+
+    if (pc < aot_blobs[b].n && aot_entry[b][pc]) {
+        if (aot_blobs[b].fn(pc, &end_after, &guard)) {
+            pc_stat_pairs += guard;
+            pc_prog_pairs[pc] += guard;
+            pc_prog_calls[pc]++;
+            return 1;
+        }
+        if (told++ < 5)
+            pc_log("VU1 AOT: %s, program at %u left the translated code for %u", aot_blobs[b].name, pc, vu.pc);
+    } else if (told++ < 5) {
+        pc_log("VU1 AOT: %s, program at %u starts at no known entry", aot_blobs[b].name, pc);
+    }
+    vu1_interp(end_after, guard, pc);
+    return 0;
 }
 
 static void aot_check_run(int b, uint32_t pc)
@@ -984,8 +1166,7 @@ static void aot_check_run(int b, uint32_t pc)
     static unsigned long mism, runs;
     static int kn_a;
     static __typeof__(*kcap) *ka;
-    int end_after = -1, k;
-    long g = 0;
+    int k;
 
     if (!kcap) {
         kcap = malloc(sizeof(*kcap) * KCAP_MAX);
@@ -997,8 +1178,7 @@ static void aot_check_run(int b, uint32_t pc)
     kcap_on = 1;
     kcap_n = 0;
     branch_pending = 0;
-    if (!aot_blobs[b].fn(pc, &end_after, &g))
-        vu1_interp(end_after, g, pc);
+    aot_run(b, pc);
     post = vu;
     memcpy(mem_post, vu1_mem, sizeof(vu1_mem));
     kn_a = kcap_n;
@@ -1020,8 +1200,8 @@ static void aot_check_run(int b, uint32_t pc)
          * history or the sticky bits (which no game microcode reads) */
         na = post;
         nb = vu;
-        mac_norm(&na);
-        mac_norm(&nb);
+        state_norm(&na);
+        state_norm(&nb);
         if (memcmp(&na, &nb, sizeof(vu)) != 0)
             what = "registers/state";
         else if (memcmp(mem_post, vu1_mem, sizeof(vu1_mem)) != 0)
@@ -1043,12 +1223,12 @@ static void aot_check_run(int b, uint32_t pc)
 }
 #endif
 
+static int mxcsr_set;
+
 void vu1_exec(uint32_t pc)
 {
-    unsigned long long t_start = __builtin_ia32_rdtsc();
-    static int mxcsr_set;
-    int end_after = -1;
-    long guard = 0;
+    /* (every 16th program is timed, and counts for all of them) */
+    unsigned long long t_start = pc_stat_vu1 & 15 ? 0 : __builtin_ia32_rdtsc();
 
     if (!mxcsr_set) {       /* the VU has no denormals: flush to zero, treat inputs as zero */
         _mm_setcsr(_mm_getcsr() | 0x8040);
@@ -1071,30 +1251,23 @@ void vu1_exec(uint32_t pc)
             goto finished;
         }
         if (!aot_disabled && b >= 0 && blob_owned[b] == aot_blobs[b].n) {
-            long g0 = 0;
-
             pc_stat_aot_calls++;
-            if (aot_blobs[b].fn(pc, &end_after, &g0)) {
-                guard = g0;
-                pc_stat_pairs += guard;
-                pc_prog_pairs[pc] += guard;
-                pc_prog_calls[pc]++;
+            if (!aot_run(b, pc))
                 goto finished;
-            }
-            guard = g0;     /* left the image: the interpreter carries on at vu.pc */
+            goto landed;    /* nothing is in flight */
         } else {
             pc_stat_interp_calls++;
         }
     }
 #endif
-    vu1_interp(end_after, guard, pc);
+    vu1_interp(-1, 0, pc);
 #ifndef VU1_GEN
 finished:
 #endif
     /* program end: pending results land; flag histories collapse to bases */
     vu.cycle += 64;
-    q_now();
-    p_now();
+    q_now(&vu);
+    p_now(&vu);
     if (vu.clip_n) {
         vu.clip_base = clip_latest();
         vu.clip_n = 0;
@@ -1112,7 +1285,11 @@ finished:
         for (r = 0; r < 32; r++)
             vu.vf_ready[r] = vu.cycle;
     }
-    pc_tsc_vu1 += __builtin_ia32_rdtsc() - t_start;
+#ifndef VU1_GEN
+landed:
+#endif
+    if (t_start)
+        pc_tsc_vu1 += (__builtin_ia32_rdtsc() - t_start) * 16;
 }
 
 __attribute__((constructor)) static void vu1_core_init(void)
@@ -1129,7 +1306,6 @@ static struct {
     uint32_t cl, wl, mode, mask, row[4], col[4];
     uint32_t base, ofst, tops, itops, dbf;
     uint32_t mark;
-    uint32_t next_pc;
     /* command being collected */
     uint32_t cmd, need, have;
     uint32_t buf[0x40000 + 8];
@@ -1141,14 +1317,80 @@ void vif1_reset(void)
     vif.cl = vif.wl = 1;
 }
 
+/* One thread reads the VIF1 stream, another may run VU1 (pc_vuq): what the
+ * stream asks of VU1, and everything that must reach the GIF in order with its
+ * kicks, then goes through a queue. */
+int pc_vuq;
+enum { VQ_WRITE, VQ_RUN, VQ_CONT, VQ_MPG, VQ_GIF, VQ_RESET, VQ_CAPTURE, VQ_WRAP };
+static Vec *vq_put(uint32_t op, uint32_t a, uint32_t n, uint32_t b);
+
+static uint32_t next_pc;
+
+static void vu_start(uint32_t pc, int cont, uint32_t top, uint32_t itop)
+{
+    vu1_top = top;
+    vu1_itop = itop;
+    vu1_exec(cont ? next_pc : pc);
+    next_pc = (vu.pc + 1) & 0x7FF;      /* MSCNT resumes after the E-bit delay slot */
+}
+
 static void vif_start_vu(uint32_t pc, int cont)
 {
-    vu1_top = vif.tops;
-    vu1_itop = vif.itops;
+    uint32_t top = vif.tops;
+
     vif.dbf ^= 1;
     vif.tops = vif.base + (vif.dbf ? vif.ofst : 0);
-    vu1_exec(cont ? vif.next_pc : pc);
-    vif.next_pc = (vu.pc + 1) & 0x7FF;   /* MSCNT resumes after the E-bit delay slot */
+    if (pc_vuq) {
+        extern unsigned int gs_sent;
+
+        gs_sent++;
+        vq_put(cont ? VQ_CONT : VQ_RUN, pc, 0, top | vif.itops << 16);
+    } else {
+        vu_start(pc, cont, top, vif.itops);
+    }
+}
+
+/* n quadwords to VU1 data memory; lanes: the fields written (x = 8) */
+static void vu_write(uint32_t addr, uint32_t n, unsigned lanes, const Vec *src)
+{
+    uint32_t i;
+
+    addr &= 0x3FF;
+    if (lanes == 15 && addr + n <= 0x400) {
+        Vec *d = mem_qw(addr);
+
+        for (i = 0; i < n; i++)
+            d[i].v = src[i].v;
+        return;
+    }
+    for (i = 0; i < n; i++)
+        store_masked(mem_qw(addr + i), src[i].v, lanes);
+}
+
+/* an MPG: n instructions (at src in the game's memory) to code address at */
+static void vu_load(uint32_t at, uint32_t n, const void *data, const void *src)
+{
+    uint32_t first = sizeof(vu1_code) - at;
+    static int trace_mpg = -1;
+
+    if (n * 8 <= first) {
+        memcpy(vu1_code + at, data, n * 8);
+    } else {
+        memcpy(vu1_code + at, data, first);
+        memcpy(vu1_code, (const uint8_t *)data + first, n * 8 - first);
+    }
+    vu1_code_changed(at / 8, n);
+#ifndef VU1_GEN
+    aot_note_mpg(at / 8, n, src);
+#endif
+    if (trace_mpg < 0)
+        trace_mpg = getenv("XENO_PC_TRACE_MPG") != NULL;
+    if (trace_mpg) {
+        uint32_t h = 2166136261u, k;
+        for (k = 0; k < n * 8; k++)
+            h = (h ^ ((const uint8_t *)data)[k]) * 16777619u;
+        pc_log("MPG at %u, %u instrs, src %p, fnv %08x", at / 8, n, src, h);
+    }
 }
 
 static uint32_t unpack_words(uint32_t code)
@@ -1178,35 +1420,36 @@ static int unpack_fast(uint32_t code, const uint32_t *data)
     int usn = (code >> 14) & 1, flg = (code >> 15) & 1;
     uint32_t addr = (code & 0x3FF) + (flg ? vif.tops : 0);
     uint32_t cl = vif.cl ? vif.cl : 256, wl = vif.wl ? vif.wl : 256;
-    uint32_t i, k;
+    uint32_t i, k, in_block = 0;
     const uint8_t *b = (const uint8_t *)data;
 
     if (((code >> 28) & 1) || vif.mode != 0 || wl > cl || (vn == 3 && vl == 3))
         return 0;
     if (num == 0)
         num = 256;
-#define QADDR(i) (cl == wl ? addr + (i) : addr + ((i) / wl) * cl + ((i) % wl))
+    /* skipping write: CL - WL quadwords are left out after every WL */
+#define NEXT() (addr++, ++in_block == wl ? (in_block = 0, addr += cl - wl) : 0)
     switch ((vn << 2) | vl) {
     case 0xC:       /* V4-32 */
-        for (i = 0; i < num; i++, b += 16)
-            memcpy(mem_qw(QADDR(i)), b, 16);
+        for (i = 0; i < num; i++, b += 16, NEXT())
+            memcpy(mem_qw(addr), b, 16);
         return 1;
     case 0x8:       /* V3-32: w keeps its value */
-        for (i = 0; i < num; i++, b += 12)
-            memcpy(mem_qw(QADDR(i)), b, 12);
+        for (i = 0; i < num; i++, b += 12, NEXT())
+            memcpy(mem_qw(addr), b, 12);
         return 1;
     case 0x4:       /* V2-32: z = x, w = y */
-        for (i = 0; i < num; i++, b += 8) {
-            Vec *d = mem_qw(QADDR(i));
+        for (i = 0; i < num; i++, b += 8, NEXT()) {
+            Vec *d = mem_qw(addr);
             memcpy(&d->u[0], b, 8);
             memcpy(&d->u[2], b, 8);
         }
         return 1;
     case 0x0:       /* S-32 */
-        for (i = 0; i < num; i++, b += 4) {
+        for (i = 0; i < num; i++, b += 4, NEXT()) {
             uint32_t v;
             memcpy(&v, b, 4);
-            mem_qw(QADDR(i))->vi = (v4i){ (int)v, (int)v, (int)v, (int)v };
+            mem_qw(addr)->vi = (v4i){ (int)v, (int)v, (int)v, (int)v };
         }
         return 1;
     default:
@@ -1218,9 +1461,9 @@ static int unpack_fast(uint32_t code, const uint32_t *data)
 
         if (w == 32)
             return 0;
-        for (i = 0; i < num; i++) {
+        for (i = 0; i < num; i++, NEXT()) {
             uint32_t val[4];
-            Vec *d = mem_qw(QADDR(i));
+            Vec *d = mem_qw(addr);
 
             for (k = 0; k < comps; k++) {
                 if (w == 16) {
@@ -1241,13 +1484,95 @@ static int unpack_fast(uint32_t code, const uint32_t *data)
             }
         }
     }
-#undef QADDR
+#undef NEXT
+    return 1;
+}
+
+static inline __attribute__((always_inline)) void expand(Vec *o, const uint8_t *b, uint32_t n, int vn, int vl, int usn)
+{
+    const int bytes = (4 >> vl) * (vn + 1);
+    const __m128i zero = _mm_setzero_si128();
+
+    for (; n; n--, o++, b += bytes) {
+        __m128i x;
+
+        if (bytes == 16) {
+            x = _mm_loadu_si128((const __m128i *)b);
+        } else if (bytes == 12) {
+            uint32_t z;
+
+            memcpy(&z, b + 8, 4);
+            x = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)b), _mm_cvtsi32_si128((int)z));
+        } else if (bytes == 8) {
+            x = _mm_loadl_epi64((const __m128i *)b);
+        } else {
+            uint64_t v = 0;
+
+            memcpy(&v, b, bytes);
+            x = bytes > 4 ? _mm_cvtsi64_si128((long long)v) : _mm_cvtsi32_si128((int)v);
+        }
+        if (vl == 2)
+            x = usn ? _mm_unpacklo_epi16(_mm_unpacklo_epi8(x, zero), zero) :
+                _mm_srai_epi32(_mm_unpacklo_epi16(zero, _mm_unpacklo_epi8(zero, x)), 24);
+        else if (vl == 1)
+            x = usn ? _mm_unpacklo_epi16(x, zero) : _mm_srai_epi32(_mm_unpacklo_epi16(zero, x), 16);
+        if (vn == 0)
+            x = _mm_shuffle_epi32(x, 0);
+        else if (vn == 1)
+            x = _mm_unpacklo_epi64(x, x);
+        _mm_storeu_si128((__m128i *)o, x);
+    }
+}
+
+/* The unpacks of contiguous quadwords in mode 0, every mask the same for all
+ * of them: into the queue, or through a buffer. */
+static int unpack_even(uint32_t code, const uint32_t *data)
+{
+    static Vec buf[256];
+    uint32_t num = (code >> 16) & 0xFF, vn = (code >> 26) & 3, vl = (code >> 24) & 3, i;
+    uint32_t addr = (code & 0x3FF) + ((code >> 15) & 1 ? vif.tops : 0), m = vif.mask & 0xFF;
+    int masked = (code >> 28) & 1;
+    unsigned lanes = vn == 2 && !masked ? 14 : 15;
+    const uint8_t *b = (const uint8_t *)data;
+    Vec *o;
+
+    if (vif.mode != 0 || vif.cl != vif.wl || vl == 3 || (masked && vif.wl != 1 && (vif.mask != m * 0x01010101u || (m >> 1 & ~m & 0x55))))
+        return 0;
+    if (num == 0)
+        num = 256;
+    if (masked)
+        for (i = 0; i < 4; i++)
+            if ((m >> i * 2 & 3) == 3)
+                lanes &= ~(8u >> i);
+    o = pc_vuq ? vq_put(VQ_WRITE, addr, num, lanes) : buf;
+    switch (vn << 3 | vl << 1 | ((code >> 14) & 1)) {
+#define E(vn, vl) case vn << 3 | vl << 1: expand(o, b, num, vn, vl, 0); break; case vn << 3 | vl << 1 | 1: expand(o, b, num, vn, vl, 1); break;
+    E(0, 0) E(0, 1) E(0, 2) E(1, 0) E(1, 1) E(1, 2) E(2, 0) E(2, 1) E(2, 2) E(3, 0) E(3, 1) E(3, 2)
+#undef E
+    }
+    if (masked && (m | m >> 1) & 0x55) {        /* fields from ROW and COL */
+        Vec keep, set;
+
+        for (i = 0; i < 4; i++) {
+            uint32_t k = m >> i * 2 & 3;
+
+            /* (COL is the cycle's word: with CL = WL = 1 always cycle 0) */
+            keep.u[i] = k ? 0 : ~0u;
+            set.u[i] = k == 1 ? vif.row[i] : k == 2 ? vif.col[0] : 0;
+        }
+        for (i = 0; i < num; i++)
+            o[i].vi = (o[i].vi & keep.vi) | set.vi;
+    }
+    if (!pc_vuq)
+        vu_write(addr, num, lanes, buf);
     return 1;
 }
 
 static void do_unpack(uint32_t code, const uint32_t *data)
 {
-    if (unpack_fast(code, data))
+    if (!pc_vuq && unpack_fast(code, data))
+        return;
+    if (unpack_even(code, data))
         return;
     {
     uint32_t num = (code >> 16) & 0xFF, vn = (code >> 26) & 3, vl = (code >> 24) & 3;
@@ -1262,7 +1587,8 @@ static void do_unpack(uint32_t code, const uint32_t *data)
     for (i = 0; i < num; i++) {
         uint32_t val[4] = { 0, 0, 0, 0 }, k;
         int from_data = wl <= cl || cycle < cl;
-        Vec *dst;
+        Vec out;
+        unsigned lanes = 0;
         uint32_t qaddr;
 
         /* destination: skipping write advances by CL per WL block */
@@ -1270,7 +1596,6 @@ static void do_unpack(uint32_t code, const uint32_t *data)
             qaddr = addr + (i / wl) * cl + (i % wl);
         else
             qaddr = addr + i;
-        dst = mem_qw(qaddr);
         if (from_data) {
             if (vn == 3 && vl == 3) {       /* V4-5: RGBA 5551 */
                 uint16_t c = bytes[bitpos / 8] | bytes[bitpos / 8 + 1] << 8;
@@ -1323,12 +1648,22 @@ static void do_unpack(uint32_t code, const uint32_t *data)
                     vif.row[k] += v;
                     v = vif.row[k];
                 }
-                dst->u[k] = v;
                 break;
-            case 1: dst->u[k] = vif.row[k]; break;
-            case 2: dst->u[k] = vif.col[cycle < 3 ? cycle : 3]; break;
-            default: break;
+            case 1: v = vif.row[k]; break;
+            case 2: v = vif.col[cycle < 3 ? cycle : 3]; break;
+            default: continue;
             }
+            out.u[k] = v;
+            lanes |= 8 >> k;
+        }
+        if (pc_vuq) {
+            *vq_put(VQ_WRITE, qaddr, 1, lanes) = out;
+        } else {
+            Vec *dst = mem_qw(qaddr);
+
+            for (k = 0; k < 4; k++)
+                if (lanes & 8 >> k)
+                    dst->u[k] = out.u[k];
         }
         if (++cycle >= wl)
             cycle = 0;
@@ -1369,11 +1704,17 @@ static void vif_exec(uint32_t code, const uint32_t *data)
         h->code = code; h->cl = vif.cl; h->wl = vif.wl; h->tops = vif.tops;
         h->d0 = data ? data[0] : 0; h->d1 = data ? data[1] : 0; h->src = data;
     }
-    int cat = cmd >= 0x60 ? 0 : (cmd == 0x50 || cmd == 0x51) ? 1 : cmd == 0x4A ? 2 : 3;
-    unsigned long long t0 = __builtin_ia32_rdtsc();
+    /* reading the clock twice for each of some 40000 commands a frame took
+     * longer than most of them: only when asked for */
+    if (vu1_timing()) {
+        int cat = cmd >= 0x60 ? 0 : (cmd == 0x50 || cmd == 0x51) ? 1 : cmd == 0x4A ? 2 : 3;
+        unsigned long long t0 = __builtin_ia32_rdtsc();
 
+        vif_exec_inner(code, data);
+        pc_tsc_vifcat[cat] += __builtin_ia32_rdtsc() - t0;
+        return;
+    }
     vif_exec_inner(code, data);
-    pc_tsc_vifcat[cat] += __builtin_ia32_rdtsc() - t0;
 }
 
 static void vif_exec_inner(uint32_t code, const uint32_t *data)
@@ -1396,25 +1737,15 @@ static void vif_exec_inner(uint32_t code, const uint32_t *data)
     case 0x30: memcpy(vif.row, data, 16); break;
     case 0x31: memcpy(vif.col, data, 16); break;
     case 0x4A: {
-        uint32_t n = num ? num : 256;
-        uint32_t at = (imm * 8) & 0x3FFF;
+        uint32_t n = num ? num : 256, at = (imm * 8) & 0x3FFF;
 
-        if (at + n * 8 <= sizeof(vu1_code))
-            memcpy(vu1_code + at, data, n * 8);
-        else {
-            uint32_t first = sizeof(vu1_code) - at;
-            memcpy(vu1_code + at, data, first);
-            memcpy(vu1_code, (const uint8_t *)data + first, n * 8 - first);
-        }
-        vu1_code_changed(at / 8, n);
-#ifndef VU1_GEN
-        aot_note_mpg(at / 8, n, data);
-#endif
-        if (getenv("XENO_PC_TRACE_MPG")) {
-            uint32_t h = 2166136261u, k;
-            for (k = 0; k < n * 8; k++)
-                h = (h ^ ((const uint8_t *)data)[k]) * 16777619u;
-            pc_log("MPG at %u, %u instrs, src %p, fnv %08x", at / 8, n, (const void *)data, h);
+        if (pc_vuq) {
+            Vec *p = vq_put(VQ_MPG, at, 1 + (n + 1) / 2, n);
+
+            memcpy(p, &data, sizeof(data));
+            memcpy(p + 1, data, n * 8);
+        } else {
+            vu_load(at, n, data, data);
         }
         break;
     }
@@ -1498,6 +1829,192 @@ __attribute__((constructor)) static void vu1_init(void)
 }
 
 #ifdef VU1_GEN
+static Vec *vq_put(uint32_t op, uint32_t a, uint32_t n, uint32_t b) { return NULL; }
+#else
+/* ------------------------------------------------------------------ */
+/* VU1 on a thread of its own                                           */
+/*                                                                      */
+/* The queue is a ring of quadwords: a header {op, a, n, b} and n       */
+/* quadwords of data, never split at the ring's end (VQ_WRAP fills it). */
+/* The stream's data is copied, so a DMA transfer is over for the game   */
+/* once it is read, as it is when the GIF thread lags behind.            */
+#define VQ_SIZE (1u << 17)              /* 2 MB: some frames' worth */
+static Vec *vq_ring;
+static uint32_t vq_at, vq_r_seen;       /* device thread: written up to here (published: vq_w); vq_r as last read */
+static volatile unsigned int vq_w __attribute__((aligned(64)));
+static volatile unsigned int vq_r __attribute__((aligned(64)));
+static volatile int vq_sleeping __attribute__((aligned(64)));
+unsigned long long pc_tsc_vuidle __attribute__((aligned(64))), pc_tsc_vqfull __attribute__((aligned(64)));
+
+static void vq_flush(void)
+{
+    if (vq_at == vq_w)
+        return;
+    __atomic_store_n(&vq_w, vq_at, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&vq_sleeping, __ATOMIC_SEQ_CST))
+        pc_futex_wake(&vq_w);
+}
+
+/* room for an entry; the caller fills in the n quadwords before the next one */
+static Vec *vq_put(uint32_t op, uint32_t a, uint32_t n, uint32_t b)
+{
+    uint32_t pos = vq_at % VQ_SIZE, pad = pos + n + 1 > VQ_SIZE ? VQ_SIZE - pos : 0;
+
+    if (vq_at - vq_w >= 128)
+        vq_flush();
+    if (vq_at + pad + n + 1 - vq_r_seen > VQ_SIZE) {
+        vq_r_seen = __atomic_load_n(&vq_r, __ATOMIC_ACQUIRE);
+        if (vq_at + pad + n + 1 - vq_r_seen > VQ_SIZE) {
+            unsigned long long t0 = __builtin_ia32_rdtsc();
+
+            vq_flush();
+            while (vq_at + pad + n + 1 - (vq_r_seen = __atomic_load_n(&vq_r, __ATOMIC_ACQUIRE)) > VQ_SIZE)
+                __builtin_ia32_pause();
+            pc_tsc_vqfull += __builtin_ia32_rdtsc() - t0;
+        }
+    }
+    if (pad) {
+        vq_ring[pos].u[0] = VQ_WRAP;
+        vq_at += pad;
+        pos = 0;
+    }
+    vq_ring[pos].vi = (v4i){ (int)op, (int)a, (int)n, (int)b };
+    vq_at += n + 1;
+    return &vq_ring[pos + 1];
+}
+
+/* the device thread's other work for the GIF, in order with the kicks */
+void pc_vuq_gif(int path, const void *data, uint32_t count)
+{
+    while (count) {
+        uint32_t n = count > 4096 ? 4096 : count;
+
+        memcpy(vq_put(VQ_GIF, (uint32_t)path, n, 0), data, (size_t)n * 16);
+        data = (const uint8_t *)data + (size_t)n * 16;
+        count -= n;
+    }
+}
+void pc_vuq_reset(void) { vq_put(VQ_RESET, 0, 0, 0); vq_flush(); }
+void pc_vuq_capture(uint64_t pmode, uint64_t dispfb, uint64_t display)
+{
+    Vec *p = vq_put(VQ_CAPTURE, 0, 2, 0);
+
+    memcpy(&p[0].u[0], &pmode, 8);
+    memcpy(&p[0].u[2], &dispfb, 8);
+    memcpy(&p[1].u[0], &display, 8);
+    vq_flush();
+}
+void pc_vuq_flush(void) { vq_flush(); }
+
+/* Returns when VU1 has done everything and its kicks are with the GIF: until
+ * the next entry the device thread may use the GIF's side itself. */
+void pc_vuq_drain(void)
+{
+    vq_flush();
+    while (__atomic_load_n(&vq_r, __ATOMIC_ACQUIRE) != vq_w)
+        __builtin_ia32_pause();
+}
+
+/* back to one thread (GIF recordings are made that way) */
+void pc_vuq_off(void)
+{
+    if (!pc_vuq)
+        return;
+    pc_vuq_drain();
+    pc_vuq = 0;
+    mxcsr_set = 0;
+}
+
+static void *vu_thread_main(void *arg)
+{
+    uint32_t r = 0, w;
+    unsigned idle = 0;
+    unsigned long long t0 = 0;
+
+    (void)arg;
+#ifdef XENO_PS4
+    thread_role(THREAD_WORKER, 0);      /* (the GL renderer has no other workers) */
+#endif
+    for (;;) {
+        w = __atomic_load_n(&vq_w, __ATOMIC_ACQUIRE);
+        if (r == w) {
+            if (!idle)
+                t0 = __builtin_ia32_rdtsc();
+            if (++idle < 3000) {
+                __builtin_ia32_pause();
+            } else {
+                __atomic_store_n(&vq_sleeping, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&vq_w, __ATOMIC_SEQ_CST) == w)
+                    pc_futex_wait(&vq_w, w);
+                __atomic_store_n(&vq_sleeping, 0, __ATOMIC_SEQ_CST);
+                idle = 1;
+            }
+            continue;
+        }
+        if (idle) {
+            pc_tsc_vuidle += __builtin_ia32_rdtsc() - t0;
+            idle = 0;
+        }
+        while (r != w) {
+            const Vec *h = &vq_ring[r % VQ_SIZE];
+            uint32_t a = h->u[1], n = h->u[2], b = h->u[3];
+
+            switch (h->u[0]) {
+            case VQ_WRITE: vu_write(a, n, b, h + 1); break;
+            case VQ_RUN: vu_start(a, 0, b & 0xFFFF, b >> 16); break;
+            case VQ_CONT: vu_start(0, 1, b & 0xFFFF, b >> 16); break;
+            case VQ_MPG: {
+                const void *src;
+
+                memcpy(&src, h + 1, sizeof(src));
+                vu_load(a, b, h + 2, src);
+                break;
+            }
+            case VQ_GIF: gif_send((int)a, h + 1, n); break;
+            case VQ_RESET: gif_send_reset(); break;
+            case VQ_CAPTURE: {
+                uint64_t v[3];
+
+                memcpy(v, h + 1, sizeof(v));
+                gs_send_capture(v[0], v[1], v[2]);
+                break;
+            }
+            default: n = VQ_SIZE - r % VQ_SIZE - 1; break;      /* VQ_WRAP */
+            }
+            r += n + 1;
+            if (r == w && __atomic_load_n(&vq_w, __ATOMIC_ACQUIRE) == w)
+                gs_send_kicks();        /* nothing more to bundle; before "done" (pc_vuq_drain) */
+            __atomic_store_n(&vq_r, r, __ATOMIC_RELEASE);
+        }
+    }
+    return NULL;
+}
+
+/* pc_gs.c, once its GIF thread runs. On the PC only when asked for: there one
+ * core has always been enough. */
+void pc_vuq_start(void)
+{
+    const char *e = getenv("XENO_PC_VU_THREAD");
+    pthread_t t;
+#ifdef XENO_PS4
+    int on = 1;
+#else
+    int on = 0;
+#endif
+
+    if (e && *e)
+        on = *e != '0';
+    if (!on || getenv("XENO_PC_GIF_RECORD"))
+        return;
+    vq_ring = aligned_alloc(64, sizeof(Vec) * VQ_SIZE);
+    if (vq_ring && pthread_create(&t, NULL, vu_thread_main, NULL) == 0) {
+        pthread_detach(t);
+        pc_vuq = 1;
+    }
+}
+#endif
+
+#ifdef VU1_GEN
 /* ------------------------------------------------------------------ */
 /* vu1gen: writes vu1_aot.inc, the game's VU1 microprograms as C.       */
 /*                                                                      */
@@ -1517,9 +2034,9 @@ static void emit_dec(const Dec *d)
 {
     printf("{ .uop = %u, .opk = %u, .bc = %u, .dest = %u, .fd = %u, .fs = %u, .ft = %u, .to_acc = %u, "
            ".setmac = %u, .scale = %u, .lop = %u, .ldest = %u, .it = %u, .is = %u, .id = %u, .fsf = %u, "
-           ".ftf = %u, .ibit = %u, .ebit = %u, .ns = %u, .imm = %d, .loi = %a }",
+           ".ftf = %u, .ibit = %u, .ebit = %u, .st = %u, .qv = %u, .pv = %u, .cv = %u, .mv = %u, .imm = %d, .loi = %a }",
            d->uop, d->opk, d->bc, d->dest, d->fd, d->fs, d->ft, d->to_acc, d->setmac, d->scale, d->lop,
-           d->ldest, d->it, d->is, d->id, d->fsf, d->ftf, d->ibit, d->ebit, d->ns, (int)d->imm, (double)d->loi);
+           d->ldest, d->it, d->is, d->id, d->fsf, d->ftf, d->ibit, d->ebit, d->st, d->qv, d->pv, d->cv, d->mv, (int)d->imm, (double)d->loi);
 }
 
 static int is_branch(const Dec *d)
@@ -1555,6 +2072,46 @@ static int succs(uint32_t p, uint32_t n, int *s)
     }
     s[k++] = p + 1 < n ? (int)(p + 1) : S_EXIT;
     return k;
+}
+
+/* Where translated code can be entered: branch targets, return addresses
+ * (after a BAL, or a constant loaded for a JR), the pair after a program's
+ * end (MSCNT) and the start of the image (the table of programs MSCAL
+ * uses). The pairs between two entries are one block to the compiler, which
+ * keeps registers and drops the cycle counts and ready times nothing reads;
+ * with an entry at every pair it could not optimize across pairs at all.
+ * Anything else that is jumped to runs in the interpreter up to the next
+ * entry (aot_run). */
+#define ENTRY_TABLE 64
+static uint8_t entry[2048];
+
+static void find_entries(uint32_t n)
+{
+    uint32_t p;
+
+    memset(entry, 0, sizeof(entry));
+    for (p = 0; p < n; p++) {
+        const Dec *d = decode(p);
+
+        if (p < ENTRY_TABLE)
+            entry[p] = 1;
+        if (is_branch(d)) {
+            if (d->lop != L_JR && d->lop != L_JALR && (uint32_t)d->imm < n)
+                entry[d->imm] = 1;
+            if ((d->lop == L_BAL || d->lop == L_JALR) && p + 2 < n)
+                entry[p + 2] = 1;
+        }
+        /* nothing runs on past a jump that is always taken: what follows its
+         * delay slot is a program's start, or a jump's target */
+        if (!d->ibit && (d->lop == L_B || d->lop == L_JR) && p + 2 < n)
+            entry[p + 2] = 1;
+        if (d->ebit && p + 2 < n)
+            entry[p + 2] = 1;
+        /* a constant that may be an address: the game's programs load return
+         * addresses for JR that way */
+        if (!d->ibit && d->lop == L_IADDIU && !d->is && (uint32_t)d->imm < n)
+            entry[d->imm] = 1;
+    }
 }
 
 static int writes_mac(const Dec *d) { return d->uop != U_NOP && d->setmac; }
@@ -1617,71 +2174,166 @@ static int mac_live(uint32_t p, uint32_t n)
     return 0;
 }
 
-/* vf registers a pair writes: the upper result and the lower destination */
-static uint32_t vf_writes(const Dec *d)
-{
-    uint32_t m = 0;
+/* ---- timing worked out in advance ----
+ *
+ * What a program can see of the clock is which Q, P, CLIP and MAC result is
+ * already visible when it reads one. Stalls and latencies depend only on the
+ * path taken, never on data, so every timing state a pair can be reached in
+ * is enumerated here, from programs starting with nothing in flight
+ * (vu1_exec sees to that). Where all of them agree on what each read sees
+ * (they do everywhere in this game's programs), translated code needs no
+ * clock and no ready times at all. */
+typedef struct {                /* what a pair's reads see; -1 no read, -2 depends on the path */
+    int8_t q, p, clip, mac;     /* q/p: 1 the pending result, 0 the one before; clip/mac: how many back */
+} Sees;
 
-    if (d->uop != U_NOP && d->uop != U_CLIP && d->uop != U_OPMULA && !d->to_acc && d->fd)
-        m |= 1u << d->fd;
-    if (!d->ibit && d->it)
-        switch (d->lop) {
-        case L_LQ: case L_MOVE: case L_MR32: case L_LQI: case L_LQD: case L_MFIR:
-        case L_RNEXT: case L_RGET: case L_MFP:
-            m |= 1u << d->it;
-            break;
-        default:
-            break;
-        }
-    return m;
+static void tim_pass(Tim *t, unsigned n)
+{
+    unsigned k;
+
+    for (k = 0; k < sizeof(*t); k++) {
+        uint8_t *b = (uint8_t *)t + k;
+        *b = *b > n ? *b - n : 0;
+    }
 }
 
-/* For each pair, pairs since each vf register was last written, at least
- * (capped at 4). A program starts with every register ready (vu1_exec), and
- * any pair may follow a JR/JALR delay slot. A read with 4 cannot stall. */
-static void stall_free(uint32_t n, uint8_t (*in)[32])
+static void tim_need(Tim *t, int r) { if (t->vf[r]) tim_pass(t, t->vf[r]); }
+
+static void tim_push(uint8_t *h)
 {
-    static uint8_t out[2048][32];
-    uint8_t ind[32];
-    uint32_t p;
-    int changed = 1, r, k;
+    h[3] = h[2]; h[2] = h[1]; h[1] = h[0]; h[0] = 4;
+}
 
-    memset(in, 4, 2048 * 32);
-    while (changed) {
-        changed = 0;
-        for (p = 0; p < n; p++) {
-            uint32_t w = vf_writes(decode(p));
+static void sees(int8_t *f, int v) { *f = *f == -1 || *f == v ? v : -2; }
 
-            for (r = 0; r < 32; r++)
-                out[p][r] = (w >> r) & 1 ? 1 : in[p][r] + 1 > 4 ? 4 : in[p][r] + 1;
+static int newest_visible(const uint8_t *h)
+{
+    int k;
+
+    for (k = 0; k < 4 && h[k]; k++)
+        ;
+    return k;
+}
+
+/* one pair, in the order pair_body works */
+static void tim_pair(const Dec *d, Tim *t, Sees *f)
+{
+    int up = -1, lo = -1, lat = 0, isp = 0;
+
+    if (d->uop != U_NOP) {
+        switch (d->uop) {
+        case U_CLIP: case U_OPMULA: case U_OPMSUB: tim_need(t, d->fs); tim_need(t, d->ft); break;
+        case U_ITOF: case U_FTOI: case U_ABS: tim_need(t, d->fs); break;
+        default:
+            tim_need(t, d->fs);
+            if (d->opk == OPK_REG || d->opk == OPK_BC) tim_need(t, d->ft);
+            if (d->opk == OPK_Q) sees(&f->q, t->q == 0);
+            break;
         }
-        memset(ind, 4, sizeof(ind));
-        for (p = 0; p < n; p++) {
-            int s[2], ns = succs(p, n, s);
-
-            for (k = 0; k < ns; k++)
-                if (s[k] == S_IND)
-                    for (r = 0; r < 32; r++)
-                        if (out[p][r] < ind[r])
-                            ind[r] = out[p][r];
-        }
-        for (p = 0; p < n; p++) {
-            int s[2], ns = succs(p, n, s);
-
-            for (k = 0; k < ns; k++)
-                if (s[k] >= 0)
-                    for (r = 0; r < 32; r++)
-                        if (out[p][r] < in[s[k]][r]) {
-                            in[s[k]][r] = out[p][r];
-                            changed = 1;
-                        }
-            for (r = 0; r < 32; r++)
-                if (ind[r] < in[p][r]) {
-                    in[p][r] = ind[r];
-                    changed = 1;
-                }
-        }
+        if (d->uop == U_CLIP)
+            tim_push(t->clip);
+        else if (!(d->uop == U_OPMULA || d->to_acc) && d->fd)
+            up = d->fd;
     }
+    if (!d->ibit)
+        switch (d->lop) {
+        case L_LQ: case L_LQI: case L_LQD: case L_MFIR: case L_RNEXT: case L_RGET: lo = d->it; break;
+        case L_SQ: case L_SQI: case L_SQD: case L_MTIR: tim_need(t, d->is); break;
+        case L_MOVE: case L_MR32: tim_need(t, d->is); lo = d->it; break;
+        case L_MFP: sees(&f->p, t->p == 0); lo = d->it; break;
+        case L_FCSET: tim_push(t->clip); break;
+        case L_FCEQ: case L_FCAND: case L_FCOR: case L_FCGET: sees(&f->clip, newest_visible(t->clip)); break;
+        case L_FSEQ: case L_FSAND: case L_FSOR: case L_FMEQ: case L_FMAND: case L_FMOR:
+            sees(&f->mac, newest_visible(t->mac)); break;
+        case L_DIV: tim_need(t, d->is); tim_need(t, d->it); lat = 7; break;
+        case L_SQRT: tim_need(t, d->it); lat = 7; break;
+        case L_RSQRT: tim_need(t, d->is); tim_need(t, d->it); lat = 13; break;
+        case L_WAITQ: tim_pass(t, t->q); break;
+        case L_WAITP: tim_pass(t, t->p); break;
+        case L_ESADD: lat = 10; isp = 1; break;
+        case L_ERSADD: case L_ELENG: case L_ERSQRT: lat = 17; isp = 1; break;
+        case L_ERLENG: lat = 23; isp = 1; break;
+        case L_EATANXY: case L_EATANXZ: case L_EATAN: lat = 53; isp = 1; break;
+        case L_ESUM: case L_ESQRT: case L_ERCPR: lat = 11; isp = 1; break;
+        case L_ESIN: lat = 28; isp = 1; break;
+        case L_EEXP: lat = 43; isp = 1; break;
+        default: break;
+        }
+    if (isp) {
+        tim_need(t, d->is);
+        tim_pass(t, t->p);
+        t->p = lat;
+    } else if (lat) {
+        tim_pass(t, t->q);
+        t->q = lat;
+    }
+    if (lo > 0)
+        t->vf[lo] = 4;
+    if (up > 0)
+        t->vf[up] = 4;
+    if (d->uop != U_NOP && d->setmac)
+        tim_push(t->mac);
+    tim_pass(t, 1);
+}
+
+static Sees sees_at[2048], sees_last[2048];     /* last: as the pair after an E bit */
+static Tim tim_max[2048];                       /* the longest waits after the pair, for a jump that leaves the code */
+
+/* dead: MAC results nothing reads (mac_live); returns how many states there were */
+static unsigned timing(uint32_t n, const uint8_t *dead)
+{
+    enum { HN = 1 << 20 };
+    static struct { Tim t; uint16_t p; uint8_t used; } *h;
+    static uint32_t *work;
+    unsigned nw = 0, total = 0, k, e;
+
+    free(h);
+    h = calloc(HN, sizeof(*h));
+    work = realloc(work, HN * sizeof(*work));
+    memset(sees_at, -1, sizeof(sees_at));
+    memset(sees_last, -1, sizeof(sees_last));
+    memset(tim_max, 0, sizeof(tim_max));
+#define REACH(pp, tt) do { \
+        uint32_t x = (pp) * 2654435761u, y_; const uint8_t *b_ = (const uint8_t *)&(tt); \
+        for (y_ = 0; y_ < sizeof(Tim); y_++) x = (x ^ b_[y_]) * 16777619u; \
+        x = (x ^ x >> 15) & (HN - 1); \
+        while (h[x].used && (h[x].p != (pp) || memcmp(&h[x].t, &(tt), sizeof(Tim)))) x = (x + 1) & (HN - 1); \
+        if (!h[x].used) { \
+            if (++total > HN / 2) { fprintf(stderr, "vu1gen: too many timing states\n"); exit(1); } \
+            h[x].used = 1; h[x].p = (pp); h[x].t = (tt); work[nw++] = x; \
+        } } while (0)
+    for (k = 0; k < n; k++)
+        if (entry[k]) {
+            Tim t;
+            memset(&t, 0, sizeof(t));
+            REACH(k, t);
+        }
+    while (nw) {
+        uint32_t x = work[--nw], p = h[x].p;
+        Tim t = h[x].t;
+        Dec d = *decode(p);
+        int s[2], ns = succs(p, n, s);
+
+        if (dead[p])
+            d.setmac = 0;
+        tim_pair(&d, &t, &sees_at[p]);
+        for (k = 0; k < sizeof(t); k++)
+            if (((uint8_t *)&t)[k] > ((uint8_t *)&tim_max[p])[k])
+                ((uint8_t *)&tim_max[p])[k] = ((uint8_t *)&t)[k];
+        if (d.ebit && p + 1 < n) {
+            Tim l = t;
+            tim_pair(decode(p + 1), &l, &sees_last[p]);
+        }
+        for (k = 0; (int)k < ns; k++)
+            if (s[k] >= 0)
+                REACH((uint32_t)s[k], t);
+            else if (s[k] == S_IND)
+                for (e = 0; e < n; e++)
+                    if (entry[e])
+                        REACH(e, t);
+    }
+#undef REACH
+    return total;
 }
 
 static int sticky_anywhere;     /* some image reads the sticky status bits */
@@ -1716,6 +2368,28 @@ static uint32_t load_blob(const char *name, const uint8_t *packet, uint32_t qwc)
     return n;
 }
 
+static void set_sees(Dec *d, const Sees *f)
+{
+    d->st = 1;
+    d->qv = f->q > 0;
+    d->pv = f->p > 0;
+    d->cv = f->clip > 0 ? f->clip : 0;
+    d->mv = f->mac > 0 ? f->mac : 0;
+}
+
+/* what is in flight after pair p, for the interpreter */
+static void emit_wait(uint32_t p)
+{
+    const uint8_t *b = (const uint8_t *)&tim_max[p];
+    uint32_t k;
+
+    printf("    {\n    static const Tim t = { {");
+    for (k = 0; k < 32; k++)
+        printf(" %u,", b[k]);
+    printf(" }, %u, %u, { %u, %u, %u, %u }, { %u, %u, %u, %u } };\n    w = &t;\n    }\n", b[32], b[33], b[34], b[35], b[36], b[37],
+           b[38], b[39], b[40], b[41]);
+}
+
 static void gen_blob(int idx, const char *name, const uint8_t *packet, uint32_t qwc)
 {
     uint32_t n = load_blob(name, packet, qwc), p;
@@ -1747,85 +2421,113 @@ static void gen_blob(int idx, const char *name, const uint8_t *packet, uint32_t 
             h = (h ^ vu1_code[p]) * 0x100000001b3ull;
         printf("#define AOT_IMG_FNV_%d 0x%016llxull\n\n", idx, h);
     }
-    printf("static int aot_fn_%d(uint32_t start, int *end_after_io, long *guard_io)\n{\n", idx);
-    printf("    static void *const tbl[%u] = {", n);
-    for (p = 0; p < n; p++)
-        printf("%s&&P%u", p == 0 ? "\n        " : p % 8 ? ", " : ",\n        ", p);
-    printf("\n    };\n    int end_after = *end_after_io;\n    long guard = *guard_io;\n    int bpend = branch_pending, btgt = branch_target;\n\n");
-    printf("#define AOT_JUMP(t) do { uint32_t t_ = (t); if (t_ < %uu && guard < VU1_GUARD) goto *tbl[t_]; vu.pc = t_; goto out; } while (0)\n", n);
-    printf("    goto *tbl[start];\n");
+    static uint8_t dead[2048];
+    unsigned ndead = 0, nmac = 0, nreads = 0, nstates;
+    const char *why = NULL;
+
+    find_entries(n);
     /* A branch in a delay slot makes its target run as that branch's delay
-     * slot, which the static sequencing below cannot see: such images keep
-     * the generic per-pair sequencing everywhere. */
-    {
-        int generic = 0;
+     * slot, which the sequencing below cannot see. */
+    for (p = 1; p < n; p++)
+        if (is_branch(decode(p - 1)) && is_branch(decode(p)))
+            why = "has a branch in a delay slot";
+    if (sticky_anywhere)
+        why = "may be seen by a status read with sticky bits";
+    for (p = 0; p < n; p++) {
+        dead[p] = writes_mac(decode(p)) && !mac_live(p, n);
+        nmac += writes_mac(decode(p));
+        ndead += dead[p];
+    }
+    nstates = timing(n, dead);
+    for (p = 0; p < n; p++) {
+        const int8_t *f = (const int8_t *)&sees_at[p], *l = (const int8_t *)&sees_last[p];
+        int k;
 
-        static uint8_t in[2048][32];
-        int ndead = 0, nmac = 0, nsafe = 0, nreads = 0;
+        for (k = 0; k < 4; k++) {
+            nreads += f[k] != -1;
+            if (f[k] == -2 || l[k] == -2)
+                why = "has a read whose timing depends on the path";
+        }
+    }
+    if (why) {      /* (does not happen with this game's programs) */
+        fprintf(stderr, "vu1gen: %s %s: it stays interpreted\n", name, why);
+        memset(entry, 0, sizeof(entry));
+    }
+    fprintf(stderr, "vu1gen: %s: %u pairs in %u timing states, %u timed reads, %u of %u MAC writes dead\n",
+            name, n, nstates, nreads, ndead, nmac);
 
-        for (p = 1; p < n; p++)
-            if (is_branch(decode(p - 1)) && is_branch(decode(p)))
-                generic = 1;
-        if (generic)
-            fprintf(stderr, "vu1gen: %s: branch in a delay slot, generic sequencing\n", name);
-        else
-            stall_free(n, in);
-        for (p = 0; p < n; p++) {
-            Dec dv = *decode(p);
-            const Dec *d = &dv;
+    printf("static const uint8_t aot_entry_%d[%u] = {", idx, n);
+    for (p = 0; p < n; p++)
+        printf("%s%u", p == 0 ? "\n        " : p % 32 ? "," : ",\n        ", entry[p]);
+    printf("\n};\n\n/* 1: the program ended; 0: the interpreter has to go on from vu.pc */\n");
+    printf("static int aot_fn_%d(uint32_t start, int *end_after_io, long *guard_io)\n{\n", idx);
+    printf("    int end_after = -1;\n    long guard = 0;\n    int bpend = 0, btgt = 0;\n    uint32_t to = start;\n"
+           "    static const Tim none;\n    const Tim *w = &none;\n    VU_COPY;\n\n    vu_take(&L);\n");
+    printf("#define AOT_JUMP(t) do { to = (t); goto jump; } while (0)\n");
+    printf("jump:\n    if (guard >= VU1_GUARD)\n        goto leave;\n    switch (to) {\n");
+    for (p = 0; p < n; p++)
+        if (entry[p])
+            printf("    case %u: goto P%u;\n", p, p);
+    printf("    default: goto leave;\n    }\n");
+    for (p = 0; p < n && !why; p++) {
+        Dec d = *decode(p);
+        int slot = p > 0 && is_branch(decode(p - 1));
+        const Dec *b = p > 0 ? decode(p - 1) : NULL;
 
-            /* flag writes nothing can see, and reads that cannot stall
-             * (the static sequencing above is what both analyses assume) */
-            if (!generic) {
-                if (writes_mac(d)) {
-                    nmac++;
-                    if (!sticky_anywhere && !mac_live(p, n)) {
-                        dv.setmac = 0;
-                        ndead++;
-                    }
-                }
-                if (in[p][d->fs] >= 4) dv.ns |= NS_UFS;
-                if (in[p][d->ft] >= 4) dv.ns |= NS_UFT;
-                if (in[p][d->is] >= 4) dv.ns |= NS_LIS;
-                if (in[p][d->it] >= 4) dv.ns |= NS_LIT;
-                nsafe += __builtin_popcount(dv.ns);
-                nreads += 4;
-            }
-            int slot = generic || (p > 0 && is_branch(decode(p - 1)));
-            const Dec *b = p > 0 ? decode(p - 1) : NULL;
+        if (dead[p])
+            d.setmac = 0;
+        set_sees(&d, &sees_at[p]);
+        if (entry[p])
+            printf("P%u:\n", p);
+        printf("{   /* %u */\n    static const Dec d = ", p);
+        emit_dec(&d);
+        printf(";\n");
+        if (slot)
+            printf("    int take = bpend, target = btgt;\n    bpend = 0;\n");
+        printf("    pair_body(&L, &d, %u, &bpend, &btgt);\n    guard++;\n", p);
+        if (d.ebit) {
+            /* the next pair to run is the last */
+            if (!slot && p + 1 < n && !is_branch(decode(p + 1))) {
+                Dec last = *decode(p + 1);
 
-            printf("P%u: {\n    static const Dec d = ", p);
-            emit_dec(d);
-            printf(";\n");
-            if (slot)
-                printf("    int take = bpend, target = btgt;\n    bpend = 0;\n");
-            printf("    pair_body(&d, %u, &bpend, &btgt);\n", p);
-            printf("    vu.cycle++; guard++;\n");
-            if (d->ebit) {
-                /* the next pair to run is the last: the interpreter runs it */
-                if (slot)
-                    printf("    vu.pc = take ? (uint32_t)target : %uu;\n", (p + 1) & 0x7FF);
-                else
-                    printf("    vu.pc = %uu;\n", (p + 1) & 0x7FF);
-                printf("    end_after = 0;\n    goto out;\n}\n");
+                set_sees(&last, &sees_last[p]);
+                printf("    {\n    static const Dec e = ");
+                emit_dec(&last);
+                printf(";\n    pair_body(&L, &e, %u, &bpend, &btgt);\n    guard++;\n    vu_give(&L);\n    vu.pc = %u;\n", p + 1, p + 1);
+                printf("    *guard_io = guard;\n    return 1;\n    }\n}\n");
                 continue;
             }
-            if (slot) {
-                if (!generic && b && b->lop != L_JR && b->lop != L_JALR && (uint32_t)b->imm < n)
-                    printf("    if (take) { if (guard < VU1_GUARD) goto P%d; vu.pc = %du; goto out; }\n", (int)b->imm, (int)b->imm);
-                else
-                    printf("    if (take) AOT_JUMP(target);\n");
-            }
-            if (p + 1 == n)
-                printf("    AOT_JUMP(%u);\n", (p + 1) & 0x7FF);
-            printf("}\n");
+            /* (the interpreter runs it) */
+            emit_wait(p);
+            if (slot)
+                printf("    vu.pc = take ? (uint32_t)target : %uu;\n", (p + 1) & 0x7FF);
+            else
+                printf("    vu.pc = %uu;\n", (p + 1) & 0x7FF);
+            printf("    end_after = 0;\n    goto out;\n}\n");
+            continue;
         }
-        fprintf(stderr, "vu1gen: %s: %d of %d MAC writes dead, %d of %d register reads stall-free\n",
-                name, ndead, nmac, nsafe, nreads);
+        if (slot) {
+            printf("    if (take) {\n");
+            if (b->lop != L_JR && b->lop != L_JALR && (uint32_t)b->imm < n)
+                printf((uint32_t)b->imm > p ? "    goto P%d;\n" :     /* (only a jump back can run on forever) */
+                       "    if (__builtin_expect(guard < VU1_GUARD, 1)) goto P%d;\n    __asm__ volatile(\"\");\n", (int)b->imm);
+            emit_wait(p);
+            printf("    AOT_JUMP(target);\n    }\n");
+        }
+        if (p + 1 == n) {
+            emit_wait(p);
+            printf("    AOT_JUMP(%u);\n", (p + 1) & 0x7FF);
+        }
+        printf("}\n");
     }
     printf("#undef AOT_JUMP\n");
-    printf("out:\n    branch_pending = bpend;\n    branch_target = btgt;\n    *end_after_io = end_after;\n    *guard_io = guard;\n    return 0;\n");
-    printf("done:\n    *end_after_io = end_after;\n    *guard_io = guard;\n    return 1;\n}\n\n");
+    printf("leave:\n    vu.pc = to;\nout:\n    vu_give(&L);\n    {   /* (copies: with L's own address taken, L would have to be in memory all along) */\n"
+           "        uint32_t c[5], m[5];\n\n"
+           "        c[0] = L.clip_val[0]; c[1] = L.clip_val[1]; c[2] = L.clip_val[2]; c[3] = L.clip_val[3]; c[4] = L.clip_val[4];\n"
+           "        m[0] = L.mac_val[0]; m[1] = L.mac_val[1]; m[2] = L.mac_val[2]; m[3] = L.mac_val[3]; m[4] = L.mac_val[4];\n"
+           "        vu_give_rest(w, L.q, L.p, c, m);\n    }\n"
+           "    branch_pending = bpend;\n    branch_target = btgt;\n    *end_after_io = end_after;\n    *guard_io = guard;\n    return 0;\n");
+    printf("}\n\n");
 }
 
 int main(void)
@@ -1854,6 +2556,9 @@ int main(void)
     printf("static const uint32_t *const aot_mpg[AOT_NBLOBS] = {");
     for (int k = 0; k < idx; k++)
         printf(" aot_mpg_%d,", k);
+    printf(" };\nstatic const uint8_t *const aot_entry[AOT_NBLOBS] = {");
+    for (int k = 0; k < idx; k++)
+        printf(" aot_entry_%d,", k);
     printf(" };\nstatic const unsigned long long aot_img_fnv[AOT_NBLOBS] = {");
     for (int k = 0; k < idx; k++)
         printf(" AOT_IMG_FNV_%d,", k);

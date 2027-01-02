@@ -157,6 +157,7 @@ static void walk_chain(int channel, uint32_t tadr, int tte)
 }
 
 unsigned int pc_stat_dma[3];
+void gs_kicks_flush(void);          /* pc_gs.c */
 
 void pc_gs_dma(int channel, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t tadr)
 {
@@ -174,6 +175,7 @@ void pc_gs_dma(int channel, uint32_t chcr, uint32_t madr, uint32_t qwc, uint32_t
         walk_chain(channel, tadr, (chcr >> 6) & 1);
     else
         sink(channel, dma_ptr(madr), qwc);
+    gs_kicks_flush();
 }
 
 /* GIF draining the MFIFO ring [rbor, rbor+size) from tag `from` up to `to`. */

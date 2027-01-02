@@ -176,6 +176,9 @@ static void *device_thread(void *arg)
     const long field_ns = 16683350;  /* 59.94 Hz */
 
     (void)arg;
+#ifdef XENO_PS4
+    thread_role(THREAD_DEVICE, 0);
+#endif
     pc_video_init();
     clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {

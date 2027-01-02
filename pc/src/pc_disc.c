@@ -412,7 +412,23 @@ static long long chd_pread(PcDisc *d, uint8_t *buf, size_t n, unsigned long long
     return (long long)done;
 }
 
+#ifdef XENO_PS4
+unsigned long long pc_tsc_disc;         /* time in reads, for the speed report */
+static long long disc_read(PcDisc *d, void *buf, size_t n, unsigned long long off);
+
 long long pc_disc_pread(PcDisc *d, void *buf, size_t n, unsigned long long off)
+{
+    unsigned long long t = __builtin_ia32_rdtsc();
+    long long r = disc_read(d, buf, n, off);
+
+    __atomic_add_fetch(&pc_tsc_disc, __builtin_ia32_rdtsc() - t, __ATOMIC_RELAXED);
+    return r;
+}
+
+static long long disc_read(PcDisc *d, void *buf, size_t n, unsigned long long off)
+#else
+long long pc_disc_pread(PcDisc *d, void *buf, size_t n, unsigned long long off)
+#endif
 {
     long long r;
 

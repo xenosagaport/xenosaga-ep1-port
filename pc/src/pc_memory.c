@@ -36,7 +36,7 @@ static const struct {
     { 0x70000000u, 0x00004000u, "scratchpad" },
 };
 
-#ifdef __x86_64__
+#if defined(__x86_64__) && !defined(XENO_PS4)
 #include <sys/personality.h>
 #include <unistd.h>
 #endif
@@ -44,7 +44,7 @@ static const struct {
 /* set when an EE window (or the RAM mirror) could not be mapped at its address */
 static int pc_map_failed;
 
-#ifdef __x86_64__
+#if defined(__x86_64__) && !defined(XENO_PS4)
 /* A 64-bit process's brk heap starts anywhere in the 1 GB above the
  * executable (an i386 one's within 32 MB), so now and then it sits on an EE
  * window. Then run once more without address randomization: the heap follows
@@ -81,6 +81,7 @@ static void pc_rerun_without_aslr(void)
 }
 #endif
 
+#ifndef XENO_PS4                        /* there the loader maps them (pc/ps4/loader/main.c) */
 __attribute__((constructor(101))) static void pc_memory_init(void)
 {
     size_t i;
@@ -103,6 +104,7 @@ __attribute__((constructor(101))) static void pc_memory_init(void)
         pc_rerun_without_aslr();
 #endif
 }
+#endif
 
 /* ---- memory and stacks the game code can address (pc_platform.h) ---- */
 

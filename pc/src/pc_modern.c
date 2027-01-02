@@ -16,6 +16,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,8 +88,11 @@ const char *pc_autosave_root(void)
     return root;
 }
 
+static void autosave_wait(void);
+
 void pc_mc_set_autosave(int on)
 {
+    autosave_wait();        /* the folder is complete before the menu lists it */
     if (on != pc_mc_autosave_on && on)
         pc_autosave_root();
     pc_mc_autosave_on = on;
@@ -197,7 +201,7 @@ static void copy_icons(const char *dst)
 
 /* Writes a new autosave (the finished SaveData image) as Xeno00, after
  * moving the older ones down and dropping the 10th. Returns 0 on success. */
-int pc_autosave_write(const void *data, int size)
+static int autosave_write(const void *data, int size)
 {
     const char *root = pc_autosave_root();
     char dir[1200], path[1400];
@@ -222,6 +226,50 @@ int pc_autosave_write(const void *data, int size)
     fclose(f);
     copy_icons(dir);
     pc_log("autosave written: %s", path);
+    return 0;
+}
+
+/* The two dozen renames and writes go to a thread of their own: on a slow
+ * disk the game stood still for them at every doorway. */
+static struct { pthread_t t; int running, size; void *data; } autosave;
+
+static void autosave_wait(void)
+{
+    if (autosave.running)
+        pthread_join(autosave.t, NULL);
+    autosave.running = 0;
+}
+
+static void *autosave_thread(void *arg)
+{
+    (void)arg;
+    autosave_write(autosave.data, autosave.size);
+    free(autosave.data);
+    autosave.data = NULL;
+    return NULL;
+}
+
+int pc_autosave_write(const void *data, int size)
+{
+    static int at_exit;
+
+    autosave_wait();
+    pc_autosave_root();                 /* (fills its static path here) */
+    autosave.data = malloc((size_t)size);
+    if (!autosave.data)
+        return autosave_write(data, size);
+    memcpy(autosave.data, data, (size_t)size);
+    autosave.size = size;
+    if (!at_exit) {
+        at_exit = 1;
+        atexit(autosave_wait);          /* quitting right after a doorway keeps the save */
+    }
+    if (pthread_create(&autosave.t, NULL, autosave_thread, NULL) != 0) {
+        free(autosave.data);
+        autosave.data = NULL;
+        return autosave_write(data, size);
+    }
+    autosave.running = 1;
     return 0;
 }
 

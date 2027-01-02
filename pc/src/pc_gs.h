@@ -36,6 +36,24 @@ uint32_t gs_read_pixel32(uint32_t bp, uint32_t bw, uint32_t psm, int x, int y);
 void vif1_transfer(const uint32_t *words, uint32_t count);
 void vif1_reset(void);
 
+/* VU1 on a thread of its own (pc_vu1.c): pc_vuq is set, the device thread's work
+ * for the GIF goes through its queue, and only that thread calls the gs_send
+ * and gif_send functions, or the device thread after pc_vuq_drain. */
+extern int pc_vuq;
+void pc_vuq_start(void);
+void pc_vuq_off(void);
+void pc_vuq_flush(void);
+void pc_vuq_drain(void);
+void pc_vuq_gif(int path, const void *qwords, uint32_t count);
+void pc_vuq_reset(void);
+void pc_vuq_capture(uint64_t pmode, uint64_t dispfb, uint64_t display);
+void gif_send(int path, const void *qwords, uint32_t count);
+void gif_send_reset(void);
+void gs_send_capture(uint64_t pmode, uint64_t dispfb, uint64_t display);
+void gs_send_kicks(void);
+void pc_futex_wait(volatile unsigned int *addr, unsigned int val);
+void pc_futex_wake(volatile unsigned int *addr);
+
 /* VU1 execution starting at instruction index pc (MSCAL imm). */
 void vu1_exec(uint32_t pc);
 uint8_t *vu1_data_mem(void);

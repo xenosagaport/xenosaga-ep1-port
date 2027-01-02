@@ -1,0 +1,279 @@
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -3102,6 +3102,85 @@
+    return VK_SUCCESS;
+ }
+ 
++/* Export for an offline compiler: RADV_EXPORT=<prefix> writes every shader
++ * created (<prefix>.vs/.ps/.cs: one "name value" line per register and
++ * argument, and <prefix>.vs.bin ... with the code). RADV_EXPORT_HI: the upper
++ * half of the addresses of descriptors and vertex buffer lists. */
++static void
++radv_shader_export(const struct radv_shader *sh, const struct radv_shader_binary *binary)
++{
++   const char *pre = getenv("RADV_EXPORT");
++   const struct radv_shader_binary_legacy *bin = (const struct radv_shader_binary_legacy *)binary;
++   const struct radv_shader_info *i = &sh->info;
++   const struct radv_shader_regs *r = &sh->regs;
++   const struct radv_userdata_locations *u = &i->user_sgprs_locs;
++   const char *st = i->stage == MESA_SHADER_VERTEX ? "vs" : i->stage == MESA_SHADER_FRAGMENT ? "ps" : "cs";
++   char p[1000];
++   FILE *f;
++
++   if (!pre || binary->type == RADV_BINARY_TYPE_RTLD)
++      return;
++   snprintf(p, sizeof(p), "%s.%s.bin", pre, st);
++   if (!(f = fopen(p, "wb")))
++      return;
++   fwrite(sh->code ? (const uint8_t *)sh->code : bin->data + bin->stats_size, 1, sh->code_size, f);
++   fclose(f);
++   snprintf(p, sizeof(p), "%s.%s", pre, st);
++   if (!(f = fopen(p, "w")))
++      return;
++#define W(n, v) fprintf(f, "%s %u\n", n, (unsigned)(v))
++#define S(n, l) if ((l).sgpr_idx >= 0) { W(n, (l).sgpr_idx); W(n "_count", (l).num_sgprs); }
++   W("code_size", sh->code_size);
++   W("exec_size", bin->exec_size);
++   W("rsrc1", sh->config.rsrc1);
++   W("rsrc2", sh->config.rsrc2);
++   W("scratch", sh->config.scratch_bytes_per_wave);
++   W("num_sgprs", sh->config.num_sgprs);
++   W("num_vgprs", sh->config.num_vgprs);
++   S("sgpr_set0", u->descriptor_sets[0]);
++   S("sgpr_scratch", u->shader_data[AC_UD_SCRATCH_RING_OFFSETS]);
++   S("sgpr_push", u->shader_data[AC_UD_PUSH_CONSTANTS]);
++   S("sgpr_indirect_sets", u->shader_data[AC_UD_INDIRECT_DESCRIPTORS]);
++   if (i->stage == MESA_SHADER_VERTEX) {
++      S("sgpr_vb", u->shader_data[AC_UD_VS_VERTEX_BUFFERS]);
++      S("sgpr_base_vertex", u->shader_data[AC_UD_VS_BASE_VERTEX_START_INSTANCE]);
++      W("needs_draw_id", i->vs.needs_draw_id);
++      W("needs_base_instance", i->vs.needs_base_instance);
++      W("is_ngg", i->is_ngg);
++      W("spi_vs_out_config", r->spi_vs_out_config);
++      W("spi_shader_pos_format", r->spi_shader_pos_format);
++      W("pa_cl_vs_out_cntl", r->pa_cl_vs_out_cntl);
++      W("vgt_reuse_off", r->vs.vgt_reuse_off);
++      for (int k = 0; k < 32; k++)
++         fprintf(f, "param%d %u\n", k, i->outinfo.vs_output_param_offset[VARYING_SLOT_VAR0 + k]);
++   } else if (i->stage == MESA_SHADER_FRAGMENT) {
++      S("sgpr_ps_state", u->shader_data[AC_UD_PS_STATE]);
++      W("db_shader_control", r->ps.db_shader_control);
++      W("spi_ps_input_ena", sh->config.spi_ps_input_ena);
++      W("spi_ps_input_addr", sh->config.spi_ps_input_addr);
++      W("spi_ps_in_control", r->ps.spi_ps_in_control);
++      W("spi_shader_z_format", r->ps.spi_shader_z_format);
++      W("num_inputs", i->ps.num_inputs);
++      W("input_mask", i->ps.input_mask);
++      W("float32_shaded_mask", i->ps.float32_shaded_mask);
++      W("other_shaded", i->ps.explicit_shaded_mask | i->ps.explicit_strict_shaded_mask | i->ps.float16_shaded_mask | i->ps.float16_hi_shaded_mask);
++      W("has_pcoord", i->ps.has_pcoord);
++      W("colors_written", i->ps.colors_written);
++      W("spi_shader_col_format", i->ps.spi_shader_col_format);
++      W("cb_shader_mask", i->ps.cb_shader_mask);
++      W("dual_src", i->ps.mrt0_is_dual_src);
++   } else {
++      S("sgpr_grid", u->shader_data[AC_UD_CS_GRID_SIZE]);
++      W("threads_x", r->cs.compute_num_thread_x);
++      W("threads_y", r->cs.compute_num_thread_y);
++      W("threads_z", r->cs.compute_num_thread_z);
++      W("resource_limits", r->cs.compute_resource_limits);
++   }
++#undef W
++#undef S
++   fclose(f);
++}
++
+ VkResult
+ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader_binary *binary, bool replayable,
+                             struct radv_serialized_shader_arena_block *replay_block, struct radv_shader_debug_info *dbg,
+@@ -3172,6 +3251,7 @@
+ 
+    /* Precompute register values for faster emission. */
+    radv_precompute_registers(device, shader);
++   radv_shader_export(shader, binary);
+ 
+    *out_shader = shader;
+ 
+--- a/src/amd/vulkan/radv_descriptor_set.c
++++ b/src/amd/vulkan/radv_descriptor_set.c
+@@ -228,6 +228,16 @@
+             }
+          }
+ 
++         if (getenv("RADV_EXPORT")) {
++            FILE *f;
++            char p[1000];
++
++            snprintf(p, sizeof(p), "%s.set", getenv("RADV_EXPORT"));
++            if ((f = fopen(p, "a"))) {
++               fprintf(f, "%u %u %u %u\n", b, (unsigned)binding->descriptorType, set_layout->binding[b].offset, set_layout->binding[b].size);
++               fclose(f);
++            }
++         }
+          set_layout->size += descriptor_count * set_layout->binding[b].size;
+          dynamic_offset_count += descriptor_count * set_layout->binding[b].dynamic_offset_count;
+       }
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1218,7 +1218,7 @@
+       .ac = &pdev->info.compiler_info,
+       .hw =
+          {
+-            .address32_hi = pdev->info.address32_hi,
++            .address32_hi = getenv("RADV_EXPORT_HI") ? strtoul(getenv("RADV_EXPORT_HI"), NULL, 0) : pdev->info.address32_hi,
+             .instr_prefetch_distance = pdev->info.instr_prefetch_distance,
+             .address_prt_wa_control_bit = pdev->info.address_prt_wa_control_bit,
+             .rbplus_allowed = pdev->info.rbplus_allowed,
+@@ -1245,7 +1245,7 @@
+             .mitigate_smem_oob =
+                pdev->info.compiler_info.has_smem_oob_access_bug && !RADV_DEBUG(instance, NO_SMEM_MITIGATION),
+             .mitigate_smem_with_null_prt =
+-               pdev->info.compiler_info.has_smem_with_null_prt_bug && radv_sparse_enabled(pdev),
++               !getenv("RADV_EXPORT") && pdev->info.compiler_info.has_smem_with_null_prt_bug && radv_sparse_enabled(pdev),
+             .bvh8 = radv_use_bvh8(pdev),
+             .no_rt = RADV_DEBUG(instance, NO_RT),
+             .rt_cps = !!(instance->perftest_flags & RADV_PERFTEST_RT_CPS),
+--- a/src/amd/vulkan/radv_shader_args.c
++++ b/src/amd/vulkan/radv_shader_args.c
+@@ -122,6 +122,10 @@
+ 
+    state->args->user_sgprs_locs.descriptor_sets_enabled |= 1u << set;
+    state->args->num_user_sgprs++;
++   if (getenv("RADV_EXPORT")) { /* (room for the upper half: emulators want address pairs) */
++      RADV_ADD_NULL_ARG(state, AC_ARG_SGPR, 1, AC_ARG_VALUE);
++      state->args->num_user_sgprs++;
++   }
+ }
+ 
+ static void
+@@ -203,6 +207,10 @@
+    if (info->type != RADV_SHADER_TYPE_GS_COPY) {
+       if (info->vs.vb_desc_usage_mask) {
+          RADV_ADD_UD_ARG(state, 1, AC_ARG_CONST_ADDR, ac.vertex_buffers, AC_UD_VS_VERTEX_BUFFERS);
++         if (getenv("RADV_EXPORT")) { /* (room for the upper half: emulators want address pairs) */
++            RADV_ADD_NULL_ARG(state, AC_ARG_SGPR, 1, AC_ARG_VALUE);
++            state->args->num_user_sgprs++;
++         }
+       }
+ 
+       RADV_ADD_UD_ARG(state, 1, AC_ARG_VALUE, ac.base_vertex, AC_UD_VS_BASE_VERTEX_START_INSTANCE);
+--- a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
+@@ -66,6 +66,9 @@
+ static nir_def *
+ convert_pointer_to_64_bit(nir_builder *b, lower_descriptors_state *state, nir_def *ptr)
+ {
++   /* (no scratch: the unused ring pointer's user SGPRs 0 and 1 carry the upper half instead) */
++   if (getenv("RADV_EXPORT"))
++      return nir_pack_64_2x32_split(b, ptr, nir_channel(b, get_scalar_arg(b, 2, state->args->ac.ring_offsets), 1));
+    return nir_pack_64_2x32_split(b, ptr, nir_imm_int(b, state->address32_hi));
+ }
+ 
+@@ -855,7 +858,7 @@
+       .combined_image_sampler_desc_size = compiler_info->combined_image_sampler_desc_size,
+       .combined_image_sampler_offset = compiler_info->combined_image_sampler_offset,
+       .disable_aniso_single_level =
+-         compiler_info->key.disable_aniso_single_level && compiler_info->ac->gfx_level < GFX8,
++         !getenv("RADV_EXPORT") && compiler_info->key.disable_aniso_single_level && compiler_info->ac->gfx_level < GFX8,
+       .has_image_load_dcc_bug = compiler_info->ac->has_image_load_dcc_bug,
+       .disable_tg4_trunc_coord = !compiler_info->ac->conformant_trunc_coord && !compiler_info->key.disable_trunc_coord,
+       .has_desc_resource_level = compiler_info->ac->has_desc_resource_level,
+--- a/src/amd/vulkan/nir/radv_nir_lower_vs_inputs.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_vs_inputs.c
+@@ -274,7 +274,9 @@
+ 
+    nir_def *vertex_buffers_arg = ac_nir_load_arg(b, &s->args->ac, s->args->ac.vertex_buffers);
+    nir_def *vertex_buffers =
+-      nir_pack_64_2x32_split(b, vertex_buffers_arg, nir_imm_int(b, s->compiler_info->hw.address32_hi));
++      nir_pack_64_2x32_split(b, vertex_buffers_arg,
++                             getenv("RADV_EXPORT") ? nir_channel(b, ac_nir_load_arg(b, &s->args->ac, s->args->ac.ring_offsets), 1)
++                                                   : nir_imm_int(b, s->compiler_info->hw.address32_hi));
+    nir_def *descriptor =
+       ac_nir_load_smem(b, 4, vertex_buffers, nir_imm_int(b, desc_index * 16), 4, ACCESS_CAN_SPECULATE);
+    nir_def *base_index = calc_vs_input_index(b, location, s);
+--- a/src/amd/vulkan/nir/radv_nir_lower_opt_fs_frag_pos.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_opt_fs_frag_pos.c
+@@ -234,6 +234,14 @@
+     */
+    nir_shader_intrinsics_pass(shader, gather_fs_frag_pos, nir_metadata_all, &state);
+ 
++   /* (exported shaders always take the position as floats: emulators know no POS_FIXED_PT) */
++   if (getenv("RADV_EXPORT")) {
++      if (!state.has_pixel_coord)
++         return false;
++      state = (opt_fs_frag_coord_and_pixel_coord_state){.lower_to_frag_coord_xy = true};
++      return nir_shader_intrinsics_pass(shader, lower_fs_frag_pos, nir_metadata_control_flow, &state);
++   }
++
+    /* Make the masks disjoint. */
+    state.frag_pos_only_bit0_uses &= ~(state.frag_pos_float_uses | state.frag_pos_integer_uses);
+    state.frag_pos_integer_uses &= ~state.frag_pos_float_uses;
+--- a/src/amd/common/nir/ac_nir_lower_mem_access_bit_sizes.c
++++ b/src/amd/common/nir/ac_nir_lower_mem_access_bit_sizes.c
+@@ -254,7 +254,7 @@
+       .range_ht = _mesa_pointer_hash_table_create(NULL),
+       .padding_bytes = padding_bytes,
+       .args = args,
+-      .fixup_smem_null_desc = fixup_smem_null_desc,
++      .fixup_smem_null_desc = fixup_smem_null_desc && !getenv("RADV_EXPORT"),
+       .fixup_smem_oob = fixup_smem_oob,
+    };
+ 
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
+@@ -3907,7 +3907,9 @@
+        * can't be inverted.
+        */
+       unsigned bit;
+-      if (nir_src_is_const(instr->src[1].src)) {
++      /* (exported shaders: no class trick, PS4 emulators don't know it) */
++      static const bool no_class = getenv("RADV_EXPORT") != NULL;
++      if (nir_src_is_const(instr->src[1].src) && !(no_class && instr->src[0].src.ssa->bit_size == 32)) {
+          bit = nir_alu_src_as_uint(instr->src[1]);
+          bit &= instr->src[0].src.ssa->bit_size - 1;
+       } else {
+--- a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
++++ b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
+@@ -387,7 +387,8 @@
+       nir_opt_load_skip_helpers_options skip_helper_options = {};
+       skip_helper_options.no_add_divergence = true;
+       skip_helper_options.intrinsic_cb = intrinsic_try_skip_helpers;
+-      nir_opt_load_skip_helpers(shader, &skip_helper_options);
++      if (!getenv("RADV_EXPORT")) /* (emulators don't follow s_or_saveexec around single loads) */
++         nir_opt_load_skip_helpers(shader, &skip_helper_options);
+    }
+ 
+    /* sanitize control flow */
+--- a/src/amd/compiler/aco_lower_branches.cpp
++++ b/src/amd/compiler/aco_lower_branches.cpp
+@@ -364,6 +364,11 @@
+       return true;
+    }
+ 
++   /* (exported shaders keep every branch: emulators find the masked parts by them) */
++   static const bool keep = getenv("RADV_EXPORT") != NULL;
++   if (keep)
++      return false;
++
+    /* Cannot remove back-edges. */
+    if (block.index >= target)
+       return false;
+--- a/src/amd/compiler/aco_lower_to_hw_instr.cpp
++++ b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+@@ -1417,7 +1417,15 @@
+       } else if (def.regClass() == s1) {
+          bld.sop1(aco_opcode::s_mov_b32, def, op);
+       } else if (def.regClass() == s2) {
+-         bld.sop1(aco_opcode::s_mov_b64, def, op);
++         static const bool halves = getenv("RADV_EXPORT") != NULL;
++         if (halves && !op.isConstant() && op.physReg() < 104 && def.physReg() < 104) {
++            /* (emulators lose track of an address moved as 64 bits) */
++            bld.sop1(aco_opcode::s_mov_b32, Definition(def.physReg(), s1), Operand(op.physReg(), s1));
++            bld.sop1(aco_opcode::s_mov_b32, Definition(def.physReg().advance(4), s1),
++                     Operand(op.physReg().advance(4), s1));
++         } else {
++            bld.sop1(aco_opcode::s_mov_b64, def, op);
++         }
+       } else if (def.regClass() == v1b && ctx->program->gfx_level >= GFX11) {
+          uint8_t swiz[] = {4, 5, 6, 7};
+          swiz[def.physReg().byte()] = op.physReg().byte();

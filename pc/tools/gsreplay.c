@@ -43,6 +43,14 @@ int pc_pthread_create(pthread_t *restrict t, const pthread_attr_t *restrict attr
 }
 
 void pc_vif_dump(const char *why) { (void)why; }     /* pc_vu1.c, for gif_xgkick */
+int pc_vuq;                     /* pc_vu1.c: no VU1 here, so no thread for it */
+void pc_vuq_start(void) { }
+void pc_vuq_off(void) { }
+void pc_vuq_flush(void) { }
+void pc_vuq_drain(void) { }
+void pc_vuq_gif(int path, const void *qwords, uint32_t count) { (void)path; (void)qwords; (void)count; }
+void pc_vuq_reset(void) { }
+void pc_vuq_capture(uint64_t pmode, uint64_t dispfb, uint64_t display) { (void)pmode; (void)dispfb; (void)display; }
 
 /* XENO_PC_PROFILE=<file>: like the game's profiler (pc_core.c), with the
  * thread: pairs of (instruction pointer, thread id). */

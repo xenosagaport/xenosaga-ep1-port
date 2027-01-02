@@ -661,6 +661,9 @@ static void *iop_main(void *unused)
 {
     (void)unused;
     pc_spu2_open();
+#ifdef XENO_PS4
+    thread_role(THREAD_IOP, 0);
+#endif
     iop_SsdStart(0, NULL);
     iop_start();
     for (;;) {

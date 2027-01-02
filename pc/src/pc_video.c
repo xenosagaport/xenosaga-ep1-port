@@ -375,7 +375,7 @@ static void close_window_safely(void)
     gsgl_present_stop();
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(XENO_PS4)
 /*
  * SIGTERM / SIGINT / SIGHUP (kill, Ctrl+C, Steam's Stop, a closed terminal)
  * used to end the process at once, skipping close_window_safely, and on the
@@ -658,6 +658,22 @@ void pc_video_present(void)
         extern int gs_trace_draws;
         gs_trace_draws = getenv("XENO_PC_TRACE_DRAWS") ? atoi(getenv("XENO_PC_TRACE_DRAWS")) : 100000;
     }
+#ifdef XENO_PS4
+    {
+        extern unsigned int FrameCount;     /* game: frames rendered (xglRenderMove) */
+        extern void pc_kernel_dump(void);
+
+        speed_note(FrameCount, frame_no, pc_kernel_dump);
+        {
+            extern unsigned long long pc_tsc_vu1, pc_tsc_dma, pc_tsc_present, pc_tsc_gqfull, pc_tsc_disc,
+                pc_tsc_vuidle, pc_tsc_vqfull, pc_tsc_gifidle;
+            const unsigned long long v[9] = { pc_tsc_vu1, pc_tsc_dma, pc_tsc_gqfull, pc_tsc_present, __builtin_ia32_rdtsc(), pc_tsc_disc,
+                                              pc_tsc_vuidle, pc_tsc_vqfull, pc_tsc_gifidle };
+
+            load_note(FrameCount, v);
+        }
+    }
+#endif
     if (getenv("XENO_PC_GSSTAT") && frame_no % 60 == 0) {
         extern unsigned int pc_stat_dma[3], pc_stat_vu1, pc_stat_xgkick;
         static struct timespec last;

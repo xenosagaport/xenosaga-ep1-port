@@ -6,6 +6,11 @@
 > All credit for the decompiled game code goes to them. Please send
 > decompilation questions and contributions there, not here.
 
+> **This branch (`ps4`)** is the source of the homebrew PS4 version: the PC port
+> plus `pc/ps4/` and the changes it needed in `pc/`. Building it:
+> [pc/docs/ps4.md](pc/docs/ps4.md). Playing it:
+> [PS4 guide](https://github.com/xenosagaport/xenosaga-trilogy-port/blob/main/docs/ps4.md).
+
 The history of this repository is the decompilation's own history (unchanged,
 with its original authors), followed by the commits that add the PC port:
 `pc/` (the PC layer: renderer, audio, input, movies, Event Theatre, launcher),

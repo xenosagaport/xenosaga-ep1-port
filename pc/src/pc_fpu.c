@@ -22,6 +22,9 @@
  * trap; a library instruction trapping on the game thread runs once with
  * IEEE rules (single-stepped with the exceptions masked).
  *
+ * (The PS4 cannot single-step, so there the same decoder computes a library
+ * instruction's IEEE result.)
+ *
  * XENO_PC_IEEE=1 turns this off. XENO_PC_FPE_LOG=1 logs each new place that
  * traps (instruction address; addr2line -e build-pc/xenosaga ADDR).
  */
@@ -103,8 +106,23 @@ static inline void mx_set(uint32_t v) { __builtin_ia32_ldmxcsr(v); }
 
 /* ---- PS2 single-precision rules ---- */
 
+#ifdef XENO_PS4
+int code_readable(const void *p);       /* pc/ps4/loader/runtime.c */
+static int ieee_rules;                  /* emulating a library instruction */
+#else
+enum { ieee_rules = 0 };
+#endif
+
 static double ps2_in(uint32_t b)
 {
+    if (ieee_rules) {
+        float f;
+
+        if (!(b & 0x7f800000u))
+            b &= 0x80000000u;               /* (denormals are zero there too: MX_GAME) */
+        memcpy(&f, &b, 4);
+        return f;
+    }
     uint32_t e = (b >> 23) & 0xff;
     double v = e ? ldexp(1.0 + (double)(b & 0x7fffff) / 8388608.0, (int)e - 127) : 0.0;
 
@@ -116,6 +134,11 @@ static uint32_t ps2_out(double v)
     uint32_t s = signbit(v) ? 0x80000000u : 0, r, e;
     float f;
 
+    if (ieee_rules) {
+        f = (float)v;
+        memcpy(&r, &f, 4);
+        return r & 0x7f800000u ? r : s;
+    }
     if (v != v || fabs(v) > (double)FLT_MAX)
         return s | 0x7f7fffffu;
     f = (float)v;
@@ -137,10 +160,10 @@ static uint32_t ps2_arith(int op, uint32_t a, uint32_t b)
     case 0x5c: return ps2_out(x - y);
     case 0x59: return ps2_out(x * y);
     case 0x5e:
-        if (y == 0.0)
+        if (y == 0.0 && !ieee_rules)
             return ((a ^ b) & 0x80000000u) | 0x7f7fffffu;
         return ps2_out(x / y);
-    case 0x51: return ps2_out(sqrt(fabs(y)));
+    case 0x51: return ps2_out(sqrt(ieee_rules ? y : fabs(y)));
     case 0x5d: return ps2_out(x < y ? x : y);
     case 0x5f: return ps2_out(x > y ? x : y);
     }
@@ -149,6 +172,8 @@ static uint32_t ps2_arith(int op, uint32_t a, uint32_t b)
 
 static int32_t sat_int(double v)
 {
+    if (ieee_rules && !(v > -2147483649.0 && v < 2147483648.0))
+        return INT32_MIN;
     if (v != v || v >= 2147483647.0)
         return 0x7fffffff;
     if (v <= -2147483648.0)
@@ -172,7 +197,13 @@ static int cmp_pred(int imm, double x, double y)
     }
 }
 
-static double d_of(const uint32_t *w) { double d; memcpy(&d, w, 8); return d; }
+static double d_of(const uint32_t *w)
+{
+    double d;
+
+    memcpy(&d, w, 8);
+    return ieee_rules && fabs(d) < DBL_MIN ? copysign(0.0, d) : d;      /* (denormals are zero: MX_GAME) */
+}
 static void d_to(uint32_t *w, double d) { memcpy(w, &d, 8); }
 
 static double d_arith(int op, double x, double y)
@@ -355,7 +386,8 @@ static int emulate(ucontext_t *uc, struct pc_fx32 *fx, const Insn *d)
             v = nearbyint(v);
 #ifdef __x86_64__
         if (d->w) {                                 /* 64-bit destination: saturate to int64 */
-            int64_t r = v != v || v >= 9223372036854775807.0 ? INT64_MAX
+            int64_t r = ieee_rules && !(v >= -9223372036854775808.0 && v < 9223372036854775808.0) ? INT64_MIN
+                        : v != v || v >= 9223372036854775807.0 ? INT64_MAX
                         : v <= -9223372036854775808.0 ? INT64_MIN : (int64_t)v;
 
             g[gpr_slot[d->reg]] = (greg_t)r;
@@ -476,6 +508,24 @@ static void fpe_handler(int sig, siginfo_t *si, void *ucv)
         log_site(eip, "PS2 result");
         return;
     }
+#ifdef XENO_PS4
+    if (code_readable((const void *)eip) && decode((const uint8_t *)eip, g, &d)) {
+        int ok;
+
+        ieee_rules = 1;
+        ok = emulate(uc, fx, &d);
+        ieee_rules = 0;
+        if (ok) {
+            fx->mxcsr &= ~MX_FLAGS;
+            g[REG_IP] = (greg_t)(eip + d.len);
+            log_site(eip, "IEEE result");
+            return;
+        }
+    }
+    fx->mxcsr = (fx->mxcsr | MX_TRAPS) & ~MX_FLAGS;
+    pc_log("fpu: unknown instruction at %#lx, PS2 float rules are off from here", (unsigned long)eip);
+    return;
+#endif
     /* a library or unhandled instruction: run it once with IEEE rules */
     fpu_steps++;
     fx->mxcsr = (fx->mxcsr | MX_TRAPS) & ~MX_FLAGS;

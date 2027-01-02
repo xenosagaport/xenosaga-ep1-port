@@ -223,8 +223,21 @@ int sceGsExecStoreImage(void *image, void *data)
     if (si->magic != PC_STORE_IMAGE_MAGIC)
         return -1;
     sceGsSyncPath(0, 0);                /* everything sent is with the GS */
-    if (pc_gs_mem_sync() < 0)
-        pc_log("sceGsExecStoreImage: GS memory sync timed out");
+    {   /* the copy of the whole GS memory is slow with the GPU GS, and the save
+         * picture reads its 16x16 blocks one by one: once is enough as long as
+         * nothing was sent since */
+        extern unsigned int gs_sent;
+        static unsigned int synced;
+        static int have;
+        unsigned int now = __atomic_load_n(&gs_sent, __ATOMIC_ACQUIRE);
+
+        if (!have || now != synced) {
+            have = pc_gs_mem_sync() >= 0;
+            synced = now;
+            if (!have)
+                pc_log("sceGsExecStoreImage: GS memory sync timed out");
+        }
+    }
     for (y = 0; y < si->h; y++) {
         for (x = 0; x < si->w; x++) {
             uint32_t v = gs_read_pixel32((uint32_t)si->bp, (uint32_t)si->bw, (uint32_t)si->psm, si->x + x, si->y + y);

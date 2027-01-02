@@ -321,6 +321,7 @@ __attribute__((constructor)) static void pc_diag_init(void)
  * data (the menu recolours the "Sort" hint string in place, for one). Make the
  * executable's non-code segments (.rodata, .eh_frame, RELRO) writable, as the
  * EE saw them. */
+#ifndef XENO_PS4                        /* there the loader maps the whole image writable */
 #include <link.h>
 #include <sys/mman.h>
 
@@ -349,6 +350,7 @@ __attribute__((constructor)) static void pc_rodata_init(void)
 {
     dl_iterate_phdr(pc_rodata_unprotect, NULL);
 }
+#endif
 
 /* ---- overlay data reset ----
  * On the PS2 loading an overlay rewrites its .data and clears its .bss. The PC

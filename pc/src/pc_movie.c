@@ -20,6 +20,9 @@
  * (pc_spu2.c), and the movie clock is the audio actually played, so the
  * picture follows the sound. When the game stops calling xglMpeg2Play (its
  * pause screen) the overlay and the sound pause with it.
+ *
+ * On a PS4 there is no ffmpeg: the disc's own movies are decoded here (pc_ipu.c), and
+ * replacements are not looked for. XENO_PC_MOVIE_NATIVE=1 does the same on a PC.
  */
 #include <SDL2/SDL.h>
 #include <dirent.h>
@@ -37,6 +40,7 @@
 #include "pc_disc.h"
 #include "pc_movie.h"
 #include "pc_movie_subs.h"
+#include "pc_ipu.h"
 #include "pc_mods.h"
 
 extern int pc_widescreen;               /* pc_gs.c: XENO_PC_WIDESCREEN */
@@ -208,6 +212,88 @@ static int probe(const char *input)
     return 0;
 }
 
+/* ---- without ffmpeg: the movie is read and decoded by the video thread ---- */
+
+static struct {
+    int on;
+    PcDisc *disc;
+    uint64_t pos, end;
+    PcMpeg2 *mpeg2;
+    uint8_t *ipu;                       /* a whole .ipu file (the logos) */
+    size_t ipu_size, ipu_pos;
+} nat;
+
+static int native_read(void *unused, uint8_t *dst, int n)
+{
+    ssize_t r;
+
+    (void)unused;
+    if ((uint64_t)n > nat.end - nat.pos)
+        n = (int)(nat.end - nat.pos);
+    r = n > 0 ? pc_disc_pread(nat.disc, dst, (size_t)n, nat.pos) : 0;
+    if (r <= 0)
+        return 0;
+    nat.pos += (uint64_t)r;
+    return (int)r;
+}
+
+static void native_close(void)
+{
+    pc_mpeg2_close(nat.mpeg2);
+    free(nat.ipu);
+    pc_disc_close(nat.disc);
+    memset(&nat, 0, sizeof(nat));
+}
+
+/* Opens the file at start..end of an image and fills in what probe() does. */
+static int native_open(const char *iso, uint64_t start, uint64_t end, int is_ipu)
+{
+    memset(&nat, 0, sizeof(nat));
+    nat.disc = pc_disc_open(iso);
+    nat.pos = start;
+    nat.end = end;
+    if (!nat.disc)
+        return -1;
+    if (is_ipu) {
+        size_t size = (size_t)(end - start);
+
+        nat.ipu = size >= 21 ? malloc(size) : NULL;
+        while (nat.ipu && nat.ipu_size < size) {
+            int n = native_read(NULL, nat.ipu + nat.ipu_size, size - nat.ipu_size > 1 << 20 ? 1 << 20 : (int)(size - nat.ipu_size));
+
+            if (n <= 0)
+                break;
+            nat.ipu_size += (size_t)n;
+        }
+        if (!nat.ipu || nat.ipu_size < 21 || memcmp(nat.ipu, "ipum", 4) != 0) {
+            native_close();
+            return -1;
+        }
+        mv.width = nat.ipu[8] | nat.ipu[9] << 8;
+        mv.height = nat.ipu[10] | nat.ipu[11] << 8;
+        mv.fps = 25;                    /* (what ffmpeg takes: the file does not say) */
+    } else {
+        nat.mpeg2 = pc_mpeg2_open(native_read, NULL);
+        if (nat.mpeg2)
+            pc_mpeg2_size(nat.mpeg2, &mv.width, &mv.height, &mv.fps);
+    }
+    if ((!nat.mpeg2 && !nat.ipu) || mv.width <= 0 || mv.height <= 0 || mv.width > 1920 || mv.height > 1088) {
+        native_close();
+        return -1;
+    }
+    mv.aspect = (mv.width == 640 || mv.width == 512) && mv.height <= 512 ? 4.0 / 3 : (double)mv.width / mv.height;
+    mv.has_audio = 0;
+    nat.on = 1;
+    return 0;
+}
+
+static int native_picture(uint8_t *dst)
+{
+    if (nat.mpeg2)
+        return pc_mpeg2_picture(nat.mpeg2, dst) == 1;
+    return pc_ipu_picture(nat.ipu, nat.ipu_size, &nat.ipu_pos, mv.width, mv.height, dst);
+}
+
 static void *video_reader(void *unused)
 {
     size_t frame = (size_t)mv.width * mv.height * 4;
@@ -228,7 +314,9 @@ static void *video_reader(void *unused)
         slot = (mv.head + mv.count) % MOVIE_SLOTS;
         dst = mv.slot[slot];
         pthread_mutex_unlock(&mv.lock);
-        while (got < frame) {
+        if (nat.on && native_picture(dst))
+            got = frame;
+        while (!nat.on && got < frame) {
             ssize_t r = read(mv.vfd, dst + got, frame - got);
 
             if (r <= 0)
@@ -540,6 +628,7 @@ void pc_movie_close(void)
         pthread_join(mv.athread, NULL);
     pc_disc_close(pss.disc);
     pss.disc = NULL;
+    native_close();
     if (mv.vfd >= 0) close(mv.vfd);
     if (mv.afd >= 0) close(mv.afd);
     mv.vfd = mv.afd = -1;
@@ -569,8 +658,12 @@ void pc_movie_close(void)
 int pc_movie_open(const char *name, unsigned int lbn, int size)
 {
     char base[64], input[1024], vrate[32];
-    int vp[2], ap[2] = { -1, -1 }, i, subs, in;
-    pid_t pid;
+    int vp[2] = { -1, -1 }, ap[2] = { -1, -1 }, i, subs, in, native = 1;
+    pid_t pid = 0;
+
+#ifndef XENO_PS4
+    native = getenv("XENO_PC_MOVIE_NATIVE") && *getenv("XENO_PC_MOVIE_NATIVE") == '1';
+#endif
 
     pc_movie_close();
     movie_base(name, base, sizeof(base));
@@ -591,7 +684,7 @@ int pc_movie_open(const char *name, unsigned int lbn, int size)
         pc_log("movie: %s skipped (XENO_PC_SKIP_MOVIES)", name);
         return -1;
     }
-    if (!find_replacement(base, input, sizeof(input))) {
+    if (native || !find_replacement(base, input, sizeof(input))) {
         const char *loose = lbn && size > 0 ? pc_cdvd_loose_path(lbn) : NULL;
         const char *iso = loose ? loose : pc_iso_path();
 
@@ -616,6 +709,16 @@ int pc_movie_open(const char *name, unsigned int lbn, int size)
          * not for the silent IPU logo streams */
         if (!strcasestr(name, ".ipu"))
             pss.disc = pc_disc_open(iso);
+        if (native && native_open(iso, pss.start, pss.end, strcasestr(name, ".ipu") != NULL) != 0) {
+            pc_log("movie: %s cannot be read; skipped", name);
+            pc_disc_close(pss.disc);
+            pss.disc = NULL;
+            return -1;
+        }
+    }
+    if (native) {
+        mv.pss_audio = pss.disc != NULL;
+        goto ready;
     }
     if (probe(input) != 0) {
         pc_log("movie: %s: ffprobe cannot read %s (is ffmpeg installed?); skipped", name, input);
@@ -672,6 +775,7 @@ int pc_movie_open(const char *name, unsigned int lbn, int size)
     close(in);
     if (mv.has_audio)
         close(ap[1]);
+ready:
     mv.pid = pid;
     mv.vfd = vp[0];
     mv.afd = ap[0];
@@ -1031,6 +1135,7 @@ typedef struct {
     int fd;
     unsigned int used;
     size_t bufsize;
+    size_t pos;             /* PS4: the next picture's place in src */
 } IpumSlot;
 
 static IpumSlot ipum[IPUM_SLOTS];
@@ -1066,6 +1171,21 @@ static void ipum_free(IpumSlot *s)
     s->fd = -1;
 }
 
+#ifdef XENO_PS4
+/* no other programs here: the decoder built in (pc_ipu.c) */
+static int ipum_start(IpumSlot *s)
+{
+    s->pos = 0;
+    s->fd = -1;
+    s->pid = 0;
+    return 0;
+}
+
+static int ipum_read(IpumSlot *s, uint8_t *dst)
+{
+    return pc_ipu_picture(s->src, (size_t)s->size, &s->pos, s->w, s->h, dst);
+}
+#else
 /* Starts ffmpeg on the movie bytes (a memfd, so the demuxer can seek): raw RGBA frames on a pipe. */
 static int ipum_start(IpumSlot *s)
 {
@@ -1133,6 +1253,7 @@ static int ipum_read(IpumSlot *s, uint8_t *dst)
     }
     return 1;
 }
+#endif
 
 /* Frame `index` of the ipum movie at src as w*h RGBA (alpha 255), or NULL if it cannot be decoded. */
 const uint8_t *pc_ipum_frame(const void *src, int size, int w, int h, int frames, int index)

@@ -27,6 +27,7 @@ below 4 GB; see pc/README.md "64-bit build".
 """
 import glob
 import os
+import shutil
 import sys
 
 X64 = '--x86-64' in sys.argv[1:]
@@ -89,6 +90,7 @@ def main():
     w(f'cpp_flags = {COMMON_CPP}')
     w(f'game_cflags = {GAME_CFLAGS}')
     w(f'pc_cflags = {PC_CFLAGS}')
+    w('cc = gcc')
     w(f'iop_cflags = {IOP_CFLAGS}')
     w(f'py = {py} -B')
     w('')
@@ -108,7 +110,7 @@ def main():
     w(f'  command = gcc $game_cflags -x cpp-output -c $in -o $out{TO_ELF64}')
     w('  description = CC $in')
     w('rule cc_pc')
-    w('  command = gcc $pc_cflags -c $in -o $out -MD -MF $out.d')
+    w('  command = $cc $pc_cflags -c $in -o $out -MD -MF $out.d')
     w('  depfile = $out.d')
     w('  deps = gcc')
     w('  description = CC(pc) $in')
@@ -198,6 +200,8 @@ def main():
         if base == 'pc_vu1':
             w(f'build {o}: cc_pc {src} | {B}/gen/vu1_aot.inc')
             w(f'  pc_cflags = $pc_cflags -I{B}/gen')
+            if shutil.which('clang'):    # seconds; gcc takes minutes and up to 10 GB, and makes slower code
+                w('  cc = clang')
         else:
             w(f'build {o}: cc_pc {src}')
         pc_objs.append(o)

@@ -4,6 +4,7 @@
 #include <stdio.h>
 
 int pc_trace;
+unsigned int gs_sent;
 void pc_log(const char *fmt, ...)
 {
     va_list ap;

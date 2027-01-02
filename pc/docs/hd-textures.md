@@ -10,8 +10,21 @@ texture. Code: `pc/src/pc_gs_hdtex.inc`, included by `pc_gs_gl.inc`.
   `textures/SLUS-20469/replacements/` folder, subfolders included) in
   `mods/textures/` next to the AppImage, or point `XENO_PC_TEXTURE_DIR` at
   them. The AppImage's `AppRun` sets the variable to `mods/textures`.
-- Needs `GL_ARB_bindless_texture` (NVIDIA, Mesa radeonsi/iris). Without it,
-  the log says so and the game's own textures are drawn.
+- Uses `GL_ARB_bindless_texture` (NVIDIA, Mesa radeonsi/iris). Without it
+  (the PS4's layer), a draw has up to 16 replacements in texture units 3 to
+  18 and each batch picks its own (`HDUNIT` in the shader, `hd_unit_fits`);
+  with one per draw a cutscene took 3900 draws a frame instead of 120, now
+  275. `XENO_PC_TEXTURE_UNIT=1` does that anywhere (same pictures; about 1.5
+  times as fast as `XENO_PC_GL_HDSPLIT=1`).
+- `XENO_PC_TEXTURE_PAK=<file>`: the pack in one file instead of a folder,
+  made by `pc/tools/hd_pak.py <zip or folder> <out.pak> [--max 2048]`. On the
+  PS4 it is `hdtex.pak` next to the disc image. The file holds the pack's
+  pictures: it is for one's own console, never to be shared.
+  On the PS4 compressed pictures must be in tiles (`gl.c`, `tile_blocks`): its
+  chip cannot read them as plain rows, which no emulator shows. The first 40
+  are noted in the log on the disk before and after they are drawn; if the
+  app dies there, `hd-starting.txt` stays and the next start turns HD
+  off and says so (the settings, Square at the start, turn it on again).
 - `XENO_PC_TEXTURE_MB` caps the GPU memory used by replacements (default
   1024). The least recently drawn ones are freed above it.
 - `XENO_PC_NO_TEXTURES=1` turns it off.
