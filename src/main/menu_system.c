@@ -231,10 +231,21 @@ extern void MenuSystemMenuMain(void);
 extern void xmodMenuReset(void);
 extern void xmodMenuFrame(void);
 #endif
+#ifdef XENO_PC
+/* the retail table holds the texts' PS2 addresses; they follow "Game Options"
+ * in MenuSystemOptionHelpText (0x004C9328) */
+#define OPTION_HELP(address) (MenuSystemOptionHelpText + ((address) - 0x004C9328))
+static const char *const optionHelpTexts[8] = {
+    OPTION_HELP(0x004C9338), OPTION_HELP(0x004C9380), OPTION_HELP(0x004C93A8), OPTION_HELP(0x004C93D0),
+    OPTION_HELP(0x004C93F8), OPTION_HELP(0x004C9428), OPTION_HELP(0x004C9460), 0
+};
+#define messageTexts (*(const MenuSystemMessageStorage *)optionHelpTexts)
+#else
 const MenuSystemMessageStorage messageTexts = {
     .words = {0x004C9338, 0x004C9380, 0x004C93A8, 0x004C93D0,
               0x004C93F8, 0x004C9428, 0x004C9460, 0}
 };
+#endif
 
 const char monitorSettingsText[24] = "Monitor Settings";
 

@@ -528,6 +528,12 @@ def fix_ee_va_start(toks, origin):
         for x in range(start + 1, end + 1):
             toks[x].text = ''
         count += 1
+    # The EE's va_list is a char *. In the 64-bit build it is a structure, and va_start through an
+    # unset char * writes to wherever that points: the type has to be the compiler's own.
+    for i in range(n - 4):
+        if count and [t.text for t in toks[i:i + 4]] == ['typedef', 'char', '*', 'va_list']:
+            toks[i + 1].text = '__builtin_va_list'
+            toks[i + 2].text = ''
     return count
 
 

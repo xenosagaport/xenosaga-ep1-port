@@ -1888,6 +1888,39 @@ static void gl_vert(const GsVertex *p, const GsVertex *attr, float u, float v, f
     o->u = u; o->v = v;
 }
 
+/* A line, upscaled: two triangles over the GS pixels it has at 1x (draw_line: each is the pixel its
+ * position lies in, the end's left out). A wide GL line cannot do this: of an even width it lies
+ * half a pixel off, and the black frame the game draws around its shadow picture then leaves the
+ * edge open (a black patch on the floor, events 1074 and 1110). */
+static void gl_line(const GsVertex *a, const GsVertex *b, int iip)
+{
+    float dx = b->x - a->x, dy = b->y - a->y;
+    int xmaj = fabsf(dx) >= fabsf(dy), k;
+    float d = xmaj ? dx : dy, m = xmaj ? dy : dx;       /* along the line, and across it */
+    float n = fmaxf(gs_ceilf(fabsf(d)), 1), dir = d < 0 ? -1 : 1;
+    float a0 = xmaj ? a->x : a->y, c0 = xmaj ? a->y : a->x;
+    float e0 = gs_floorf(a0) - 0.5f * dir, e1 = e0 + n * dir, step = m / n * dir;
+    GsVertex q[4];
+
+    for (k = 0; k < 4; k++) {           /* start, start, end, end; one side, the other */
+        float e = k < 2 ? e0 : e1, c;
+
+        q[k] = k < 2 ? *a : *b;
+        if (!iip) {
+            q[k].r = b->r; q[k].g = b->g; q[k].b = b->b; q[k].a = b->a;
+        }
+        c = m == 0 ? gs_floorf(c0) : c0 + (e - gs_floorf(a0)) * step - 0.5f;
+        c += k & 1 ? 0.5f : -0.5f;
+        q[k].x = xmaj ? e : c;
+        q[k].y = xmaj ? c : e;
+    }
+    for (k = 0; k < 2; k++) {
+        gl_vert(&q[k], &q[k], q[k].u, q[k].v, q[k].s, q[k].t);
+        gl_vert(&q[k + 1], &q[k + 1], q[k + 1].u, q[k + 1].v, q[k + 1].s, q[k + 1].t);
+        gl_vert(&q[k + 2], &q[k + 2], q[k + 2].u, q[k + 2].v, q[k + 2].s, q[k + 2].t);
+    }
+}
+
 /* Debugging (gs_gl == 2, XENO_PC_GL_WATCH=x,y,fbp,present): before every draw
  * of that present, the pixel in both GSes; logs each draw after which
  * either changed (the software GS draws after this hook). */
@@ -2329,7 +2362,7 @@ static void gsgl_draw(const GsCmd *cmd)
         }
     }
     /* the key is sc_key (the state) plus these: compare the state by its version */
-    sc_key.prim = type == 0 ? GL_POINTS : type == 1 ? GL_LINES : GL_TRIANGLES;
+    sc_key.prim = type == 0 ? GL_POINTS : type == 1 && gl_scale == 1 ? GL_LINES : GL_TRIANGLES;
     sc_key.ct = ct;
     sc_key.zt = zt;
     sc_key.zmode = zmode;
@@ -2386,6 +2419,10 @@ static void gsgl_draw(const GsCmd *cmd)
         gl_vert(&v[0], &v[0], v[0].u, v[0].v, v[0].s, v[0].t);
         break;
     case 1:
+        if (gl_scale > 1) {
+            gl_line(&v[0], &v[1], st->iip);
+            break;
+        }
         gl_vert(&v[0], &v[0], v[0].u, v[0].v, v[0].s, v[0].t);
         gl_vert(&v[1], st->iip ? &v[1] : &v[1], v[1].u, v[1].v, v[1].s, v[1].t);
         break;

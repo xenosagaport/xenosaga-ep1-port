@@ -135,6 +135,14 @@ static void dmac_poll(void)
 
         if (!(chcr & CHCR_STR))
             continue;
+        if (c == 1 && (REG(chan_base[2]) & CHCR_STR) && mfd != 3) {
+            /* the game started both since the look at the GIF above (it waits
+             * there for the draw environment, then sends the clear and the
+             * frame): the clear goes first, or it wipes the depth after the
+             * frame was tested against the last one's (black holes) */
+            k = 0;
+            continue;
+        }
         if (c == 8) {
             spr_from_transfer();
         } else if (c == 2 && mfd == 3) {
